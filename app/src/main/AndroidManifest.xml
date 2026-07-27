@@ -19,6 +19,10 @@
     <uses-feature android:name="android.hardware.sensor.accelerometer" android:required="true" />
     <uses-feature android:name="android.hardware.sensor.gyroscope" android:required="true" />
     <uses-feature android:name="android.hardware.location.gps" android:required="true" />
+    <!-- Optional: many phones (especially budget ones) lack a barometer.
+         SensorEngine detects its absence and falls back to GPS/IMU-only
+         altitude, so this must not gate installability. -->
+    <uses-feature android:name="android.hardware.sensor.barometer" android:required="false" />
 
     <!-- Any app can hold this permission (protectionLevel "normal" is granted
          automatically at install time, no runtime prompt) -- it exists to gate

@@ -117,6 +117,10 @@ void KalmanFilter6D::updateVelocity(const Vector3& velocity, const Vector3& velo
     updateGeneric3(velocity, velocityStdDev, 3);
 }
 
+void KalmanFilter6D::updateAltitude(double altitudeMeters, double altitudeStdDev) {
+    updateScalar(2, altitudeMeters, altitudeStdDev);
+}
+
 void KalmanFilter6D::updateGeneric3(const Vector3& z, const Vector3& stdDev, int offset) {
     // Innovation: y = z - H x, where H selects the 3 state components at `offset`.
     Vector3 y{};
@@ -152,6 +156,26 @@ void KalmanFilter6D::updateGeneric3(const Vector3& z, const Vector3& stdDev, int
             for (int c = 0; c < 3; ++c) sum += k[i][c] * P_[offset + c][j];
             newP[i][j] -= sum;
         }
+    P_ = newP;
+}
+
+void KalmanFilter6D::updateScalar(int stateIndex, double measurement, double stdDev) {
+    // Scalar specialization of the same update: H selects a single state
+    // component, so S, K, and the covariance correction collapse to a
+    // 1x1/6x1/6x6 form instead of updateGeneric3's 3x3/6x3/6x6.
+    double y = measurement - x_[stateIndex];
+    double s = P_[stateIndex][stateIndex] + stdDev * stdDev;
+    if (s < 1e-12) return; // degenerate zero-noise call; nothing sane to do
+
+    Vector6 k{};
+    for (int i = 0; i < 6; ++i) k[i] = P_[i][stateIndex] / s;
+
+    for (int i = 0; i < 6; ++i) x_[i] += k[i] * y;
+
+    Matrix6 newP = P_;
+    for (int i = 0; i < 6; ++i)
+        for (int j = 0; j < 6; ++j)
+            newP[i][j] -= k[i] * P_[stateIndex][j];
     P_ = newP;
 }
 

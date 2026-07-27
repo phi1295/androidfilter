@@ -25,6 +25,11 @@ struct EngineSnapshot {
     double originLatitudeDeg = 0.0;
     double originLongitudeDeg = 0.0;
     double originAltitudeMeters = 0.0;
+
+    // Whether the Up axis is currently getting barometer-assisted altitude
+    // corrections (see baroOffsetMeters_ below), so consumers can tell
+    // "GPS-only vertical accuracy" apart from "barometer-refined."
+    bool baroActive = false;
 };
 
 // Owns the sensor read loop, attitude estimate, and position Kalman filter.
@@ -42,7 +47,11 @@ struct EngineSnapshot {
 // IMU sample.
 //
 // Between GPS fixes, a zero-velocity update bounds drift while the device
-// is detected as stationary (see threadMain's ZUPT block in the .cpp).
+// is detected as stationary (see threadMain's ZUPT block in the .cpp), and
+// a barometer (where present) refines the Up axis: pressure readings give a
+// precise *relative* altitude but drift in absolute terms with weather, so
+// they're periodically re-anchored (baroOffsetMeters_) against GPS altitude
+// whenever a reasonably accurate fix arrives -- see onGpsFix.
 class SensorEngine {
 public:
     SensorEngine();
@@ -57,10 +66,13 @@ public:
     // Thread-safe: called from Java's location callback thread. The first
     // fix establishes the local ENU origin all positions are reported
     // relative to, and seeds the filter's initial state/covariance; dead
-    // reckoning only begins once that anchor exists.
+    // reckoning only begins once that anchor exists. When a barometer
+    // reading is available and this fix's vertical accuracy is good enough,
+    // this also re-anchors the barometer's altitude offset against it.
     void onGpsFix(double latitudeDeg, double longitudeDeg, double altitudeMeters,
                   float horizontalAccuracyMeters, bool hasSpeed, float speedMetersPerSecond,
-                  bool hasBearing, float bearingDeg, float speedAccuracyMetersPerSecond);
+                  bool hasBearing, float bearingDeg, float speedAccuracyMetersPerSecond,
+                  bool hasVerticalAccuracy, float verticalAccuracyMeters);
 
     EngineSnapshot snapshot() const;
 
@@ -78,6 +90,15 @@ private:
     bool haveState_ = false;
     int64_t lastGyroTimestampNs_ = 0;
     int64_t lastAccelTimestampNs_ = 0;
+
+    // Barometer state. Touched from both the sensor thread (each pressure
+    // sample updates lastRawPressureAltitudeMeters_) and onGpsFix (each good
+    // fix re-anchors baroOffsetMeters_), so -- unlike the ZUPT variance
+    // tracking, which stays purely thread-local -- these live under mutex_.
+    bool haveBaro_ = false;
+    double lastRawPressureAltitudeMeters_ = 0.0;
+    bool haveBaroCalibration_ = false;
+    double baroOffsetMeters_ = 0.0;
 };
 
 } // namespace androidfilter

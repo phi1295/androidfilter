@@ -17,7 +17,12 @@ object NativeEngine {
     /** Stops and joins the native sensor thread. */
     external fun nativeStop()
 
-    /** Feeds a GPS/location fix into the filter's measurement update. */
+    /**
+     * Feeds a GPS/location fix into the filter's measurement update. When a
+     * barometer is present and this fix's vertical accuracy is good enough,
+     * it also re-anchors the barometer's altitude offset (see
+     * SensorEngine::onGpsFix in the native code).
+     */
     external fun nativeOnGpsFix(
         latitudeDeg: Double,
         longitudeDeg: Double,
@@ -28,11 +33,14 @@ object NativeEngine {
         hasBearing: Boolean,
         bearingDeg: Float,
         speedAccuracyMetersPerSecond: Float,
+        hasVerticalAccuracy: Boolean,
+        verticalAccuracyMeters: Float,
     )
 
     /**
      * Returns the latest filter state as
-     * [valid(0/1), px, py, pz, vx, vy, vz, positionUncertaintyMeters].
+     * [valid(0/1), px, py, pz, vx, vy, vz, positionUncertaintyMeters,
+     *  originValid(0/1), originLat, originLon, originAlt, baroActive(0/1)].
      */
     external fun nativeGetState(): DoubleArray
 }

@@ -146,6 +146,7 @@ class MainActivity : AppCompatActivity() {
                 update.upMeters,
                 update.horizontalSpeedMps,
                 update.positionUncertaintyMeters,
+                getString(if (update.baroActive) R.string.altitude_source_baro else R.string.altitude_source_gps),
             )
         } else {
             getString(R.string.waiting_for_gps_fix)

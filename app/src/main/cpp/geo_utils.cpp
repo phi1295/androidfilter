@@ -7,6 +7,7 @@ namespace androidfilter {
 namespace {
 constexpr double kEarthRadiusMeters = 6378137.0; // WGS84 semi-major axis
 constexpr double kDegToRad = M_PI / 180.0;
+constexpr double kStandardSeaLevelPressureHpa = 1013.25;
 } // namespace
 
 LocalPosition toLocalEnu(const GeoOrigin& origin, double latitudeDeg, double longitudeDeg, double altitudeMeters) {
@@ -19,6 +20,10 @@ LocalPosition toLocalEnu(const GeoOrigin& origin, double latitudeDeg, double lon
     p.east = dLon * kEarthRadiusMeters * std::cos(refLatRad);
     p.up = altitudeMeters - origin.altitudeMeters;
     return p;
+}
+
+double pressureAltitudeMeters(double pressureHpa) {
+    return 44330.0 * (1.0 - std::pow(pressureHpa / kStandardSeaLevelPressureHpa, 1.0 / 5.255));
 }
 
 } // namespace androidfilter

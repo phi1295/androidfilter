@@ -21,4 +21,14 @@ struct LocalPosition {
 // phone dead reckoning; not intended for long-range/global-scale navigation.
 LocalPosition toLocalEnu(const GeoOrigin& origin, double latitudeDeg, double longitudeDeg, double altitudeMeters);
 
+// Converts barometric pressure (hPa) to altitude (meters) via the standard
+// international barometric formula, referenced against the standard
+// sea-level pressure constant (1013.25 hPa). The *absolute* value this
+// returns drifts with local weather (a passing pressure system can shift it
+// by tens of meters), so callers should treat it as a precise relative
+// measure and re-anchor its offset against an independent absolute
+// reference (e.g. GPS altitude) periodically -- see SensorEngine's
+// baroOffsetMeters_.
+double pressureAltitudeMeters(double pressureHpa);
+
 } // namespace androidfilter

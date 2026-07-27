@@ -194,6 +194,40 @@ void testGeoUtilsOneDegreeNorthIsRoughly111km() {
     expectNear(p.east, 0.0, 1e-6, "one degree north has no east component");
 }
 
+void testPressureAltitudeIsZeroAtStandardSeaLevel() {
+    expectNear(androidfilter::pressureAltitudeMeters(1013.25), 0.0, 1e-6, "pressure altitude at standard sea level");
+}
+
+void testPressureAltitudeRoundTripsThroughTheSameFormula() {
+    // Invert altitude = 44330 * (1 - (P/P0)^(1/5.255)) algebraically to get
+    // the pressure a *correct* implementation would report for a chosen
+    // altitude, then check pressureAltitudeMeters recovers that altitude.
+    // Catches sign/exponent-inversion bugs without needing external
+    // reference tables.
+    const double kSeaLevelHpa = 1013.25;
+    for (double targetAltitude : {0.0, 500.0, 1500.0, 3000.0}) {
+        double pressureHpa = kSeaLevelHpa * std::pow(1.0 - targetAltitude / 44330.0, 5.255);
+        double recovered = androidfilter::pressureAltitudeMeters(pressureHpa);
+        expectNear(recovered, targetAltitude, 1e-3, "pressure altitude round trip");
+    }
+}
+
+void testUpdateAltitudeConvergesTowardMeasurement() {
+    androidfilter::KalmanFilter6D kf;
+    androidfilter::Vector6 initState{}; // altitude (index 2) starts at 0
+    androidfilter::Matrix6 initCov{};
+    for (int i = 0; i < 6; ++i) initCov[i][i] = 100.0; // very uncertain
+    kf.reset(initState, initCov);
+
+    kf.updateAltitude(25.0, 0.5); // tight barometer-derived measurement
+
+    auto p = kf.position();
+    expectNear(p[2], 25.0, 1.0, "altitude update convergence toward barometer measurement");
+    // Only the Up axis should move; East/North are unrelated states.
+    expectNear(p[0], 0.0, 1e-9, "altitude update leaves east untouched");
+    expectNear(p[1], 0.0, 1e-9, "altitude update leaves north untouched");
+}
+
 } // namespace
 
 int main() {
@@ -206,6 +240,9 @@ int main() {
     testAttitudeGravityRemovalAfterYawRotation();
     testGeoUtilsOriginIsZero();
     testGeoUtilsOneDegreeNorthIsRoughly111km();
+    testPressureAltitudeIsZeroAtStandardSeaLevel();
+    testPressureAltitudeRoundTripsThroughTheSameFormula();
+    testUpdateAltitudeConvergesTowardMeasurement();
 
     if (gFailures == 0) {
         std::printf("All native core tests passed.\n");

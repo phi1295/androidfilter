@@ -58,6 +58,19 @@ frame, meters and m/s:
   ZUPT (a phone in a hand or pocket is never truly motionless mid-stride the
   way a shoe is during stance) -- it only catches the device actually
   stopping, not gait-cycle-level corrections while still walking.
+- **Barometer (where present)**: pressure readings give a precise *relative*
+  altitude -- a decent MEMS barometer resolves well under a meter of change
+  -- but their absolute value drifts with local weather (a passing pressure
+  system can shift it tens of meters), so it's only used once anchored: the
+  first time a GPS fix with good vertical accuracy (< 15m) arrives while a
+  barometer reading exists, `SensorEngine::onGpsFix` records the offset
+  between the two, and every subsequent barometer sample becomes an Up-axis
+  Kalman update via that offset. Every later good-accuracy GPS fix
+  re-anchors the offset, keeping the weather drift bounded. This is what
+  lets altitude stay accurate indoors/underground during a GPS gap, well
+  past what IMU-only vertical dead reckoning could hold. Devices without a
+  barometer (common on budget phones) fall back to GPS/IMU-only altitude, as
+  before; `PositionUpdate.baroActive` tells a consumer which is in effect.
 
 Attitude (`attitude_estimator.cpp`) is a direction-cosine-matrix
 complementary filter: the gyroscope is integrated for fast response,

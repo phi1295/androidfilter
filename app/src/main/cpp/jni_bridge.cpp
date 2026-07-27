@@ -55,16 +55,19 @@ Java_com_androidfilter_app_NativeEngine_nativeOnGpsFix(
     jfloat horizontalAccuracyMeters,
     jboolean hasSpeed, jfloat speedMetersPerSecond,
     jboolean hasBearing, jfloat bearingDeg,
-    jfloat speedAccuracyMetersPerSecond) {
+    jfloat speedAccuracyMetersPerSecond,
+    jboolean hasVerticalAccuracy, jfloat verticalAccuracyMeters) {
     std::lock_guard<std::mutex> lock(gEngineMutex);
     if (!gEngine) return;
     gEngine->onGpsFix(latitudeDeg, longitudeDeg, altitudeMeters, horizontalAccuracyMeters,
                        hasSpeed == JNI_TRUE, speedMetersPerSecond,
-                       hasBearing == JNI_TRUE, bearingDeg, speedAccuracyMetersPerSecond);
+                       hasBearing == JNI_TRUE, bearingDeg, speedAccuracyMetersPerSecond,
+                       hasVerticalAccuracy == JNI_TRUE, verticalAccuracyMeters);
 }
 
 // Returns [valid, px, py, pz, vx, vy, vz, positionUncertaintyMeters,
-//          originValid, originLat, originLon, originAlt] (0/1 for booleans).
+//          originValid, originLat, originLon, originAlt, baroActive]
+// (0/1 for booleans).
 extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_com_androidfilter_app_NativeEngine_nativeGetState(JNIEnv* env, jobject /*thiz*/) {
     androidfilter::EngineSnapshot snap;
@@ -73,15 +76,16 @@ Java_com_androidfilter_app_NativeEngine_nativeGetState(JNIEnv* env, jobject /*th
         if (gEngine) snap = gEngine->snapshot();
     }
 
-    jdoubleArray result = env->NewDoubleArray(12);
-    double values[12] = {
+    jdoubleArray result = env->NewDoubleArray(13);
+    double values[13] = {
         snap.valid ? 1.0 : 0.0,
         snap.position[0], snap.position[1], snap.position[2],
         snap.velocity[0], snap.velocity[1], snap.velocity[2],
         snap.positionUncertaintyMeters,
         snap.originValid ? 1.0 : 0.0,
-        snap.originLatitudeDeg, snap.originLongitudeDeg, snap.originAltitudeMeters
+        snap.originLatitudeDeg, snap.originLongitudeDeg, snap.originAltitudeMeters,
+        snap.baroActive ? 1.0 : 0.0
     };
-    env->SetDoubleArrayRegion(result, 0, 12, values);
+    env->SetDoubleArrayRegion(result, 0, 13, values);
     return result;
 }

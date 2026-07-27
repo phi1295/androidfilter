@@ -34,6 +34,14 @@ constexpr double kStationaryMinDurationSeconds = 0.75; // sustained quiescence r
 constexpr double kZuptIntervalSeconds = 0.2; // minimum gap between ZUPT corrections (they're not iid faster than this)
 constexpr double kZuptVelocityStdDev = 0.08; // m/s, 1-sigma confidence in the "velocity is zero" pseudo-measurement
 
+// Barometer tuning. Pressure-derived altitude is precise short-term (a
+// decent MEMS barometer resolves sub-meter changes) but its absolute value
+// drifts with weather, so it's only usable once anchored against a GPS
+// altitude fix, and only re-anchored when that fix's vertical accuracy is
+// good enough to be worth trusting over the previous anchor.
+constexpr double kBaroAltitudeStdDev = 0.5; // m, 1-sigma confidence in a barometer-derived altitude update
+constexpr double kMaxVerticalAccuracyForBaroCalibrationMeters = 15.0;
+
 int32_t sampleIntervalUs(const ASensor* sensor) {
     int32_t minDelay = ASensor_getMinDelay(sensor);
     return minDelay > 0 ? minDelay : kFallbackSampleIntervalUs;
@@ -62,7 +70,8 @@ void SensorEngine::stop() {
 
 void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double altitudeMeters,
                              float horizontalAccuracyMeters, bool hasSpeed, float speedMetersPerSecond,
-                             bool hasBearing, float bearingDeg, float speedAccuracyMetersPerSecond) {
+                             bool hasBearing, float bearingDeg, float speedAccuracyMetersPerSecond,
+                             bool hasVerticalAccuracy, float verticalAccuracyMeters) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!origin_.valid) {
@@ -72,10 +81,21 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
     Vector3 position{local.east, local.north, local.up};
 
     // Android's Location.getAccuracy() is (roughly) a 68% confidence radius;
-    // treat it as the East/North 1-sigma and give altitude a looser bound
-    // since GPS vertical accuracy is typically 2-3x worse than horizontal.
+    // treat it as the East/North 1-sigma. Prefer the platform's own vertical
+    // accuracy when this fix reports one; otherwise fall back to a rough
+    // heuristic, since GPS vertical accuracy is typically 2-3x worse than
+    // horizontal.
     double horiz = std::max(1.0, static_cast<double>(horizontalAccuracyMeters));
-    Vector3 positionStdDev{horiz, horiz, horiz * 2.5};
+    double vert = hasVerticalAccuracy ? std::max(1.0, static_cast<double>(verticalAccuracyMeters)) : horiz * 2.5;
+    Vector3 positionStdDev{horiz, horiz, vert};
+
+    // Re-anchor the barometer's altitude offset against this fix, if we have
+    // a recent pressure reading and this fix's vertical accuracy is good
+    // enough to be worth trusting over whatever anchor we had before.
+    if (haveBaro_ && vert < kMaxVerticalAccuracyForBaroCalibrationMeters) {
+        baroOffsetMeters_ = local.up - lastRawPressureAltitudeMeters_;
+        haveBaroCalibration_ = true;
+    }
 
     if (!haveState_) {
         Vector6 initialState{position[0], position[1], position[2], 0.0, 0.0, 0.0};
@@ -110,6 +130,7 @@ EngineSnapshot SensorEngine::snapshot() const {
     snap.originLatitudeDeg = origin_.latitudeDeg;
     snap.originLongitudeDeg = origin_.longitudeDeg;
     snap.originAltitudeMeters = origin_.altitudeMeters;
+    snap.baroActive = haveBaroCalibration_;
     if (!haveState_) return snap;
     snap.position = kalman_.position();
     snap.velocity = kalman_.velocity();
@@ -135,6 +156,10 @@ void SensorEngine::threadMain(std::string packageName) {
     // below (suppress it if a step landed a moment ago even if variance
     // briefly dipped mid-stride). Not every device exposes this sensor.
     const ASensor* stepDetector = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_STEP_DETECTOR);
+    // Optional: not every device has a barometer. Falls back to GPS-only
+    // altitude (as before) when absent -- see the PRESSURE case below and
+    // the recalibration logic in onGpsFix.
+    const ASensor* pressure = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_PRESSURE);
 
     if (!accel || !gyro) {
         LOGW("Missing accelerometer or gyroscope; dead reckoning requires both");
@@ -159,6 +184,10 @@ void SensorEngine::threadMain(std::string packageName) {
     if (stepDetector) {
         ASensorEventQueue_enableSensor(queue, stepDetector);
         ASensorEventQueue_setEventRate(queue, stepDetector, sampleIntervalUs(stepDetector));
+    }
+    if (pressure) {
+        ASensorEventQueue_enableSensor(queue, pressure);
+        ASensorEventQueue_setEventRate(queue, pressure, sampleIntervalUs(pressure));
     }
 
     Vector3 latestMag{1.0, 0.0, 0.0};
@@ -199,6 +228,18 @@ void SensorEngine::threadMain(std::string packageName) {
                 }
                 case ASENSOR_TYPE_STEP_DETECTOR: {
                     lastStepTimestampNs = event.timestamp;
+                    break;
+                }
+                case ASENSOR_TYPE_PRESSURE: {
+                    // data[0] holds hPa, mirroring Java's SensorEvent.values[0]
+                    // contract for TYPE_PRESSURE.
+                    double pressureHpa = event.data[0];
+                    lastRawPressureAltitudeMeters_ = pressureAltitudeMeters(pressureHpa);
+                    haveBaro_ = true;
+                    if (haveState_ && haveBaroCalibration_) {
+                        kalman_.updateAltitude(
+                            lastRawPressureAltitudeMeters_ + baroOffsetMeters_, kBaroAltitudeStdDev);
+                    }
                     break;
                 }
                 case ASENSOR_TYPE_ACCELEROMETER: {

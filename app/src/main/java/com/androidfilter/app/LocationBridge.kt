@@ -101,6 +101,8 @@ class LocationBridge(private val context: Context) {
             location.hasBearing(),
             location.bearing,
             if (location.hasSpeedAccuracy()) location.speedAccuracyMetersPerSecond else DEFAULT_SPEED_ACCURACY_MPS,
+            location.hasVerticalAccuracy(),
+            location.verticalAccuracyMeters + extraUncertaintyMeters,
         )
     }
 

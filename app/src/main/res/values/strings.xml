@@ -12,5 +12,7 @@
     <string name="notification_channel_name">Dead reckoning</string>
     <string name="notification_title">AndroidFilter is tracking</string>
     <string name="notification_text">Fusing IMU + GPS in native code</string>
-    <string name="position_format">E: %.1f m  N: %.1f m  U: %.1f m\nspeed: %.2f m/s\n±%.1f m</string>
+    <string name="position_format">E: %1$.1f m  N: %2$.1f m  U: %3$.1f m (%6$s)\nspeed: %4$.2f m/s\n±%5$.1f m</string>
+    <string name="altitude_source_gps">GPS/IMU</string>
+    <string name="altitude_source_baro">barometer-assisted</string>
 </resources>

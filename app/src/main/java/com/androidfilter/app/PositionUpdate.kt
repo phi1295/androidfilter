@@ -28,6 +28,11 @@ data class PositionUpdate(
     val originLatitudeDeg: Double,
     val originLongitudeDeg: Double,
     val originAltitudeMeters: Double,
+    // Whether upMeters currently includes barometer-assisted altitude
+    // correction (only possible once a barometer reading has been anchored
+    // against a good-accuracy GPS fix -- see SensorEngine::onGpsFix). False
+    // means the Up axis is GPS/IMU only, which is typically noisier.
+    val baroActive: Boolean,
 ) : Parcelable {
     val horizontalSpeedMps: Double
         get() = sqrt(velocityEastMps * velocityEastMps + velocityNorthMps * velocityNorthMps)
@@ -41,15 +46,16 @@ data class PositionUpdate(
             positionUncertaintyMeters = 0.0,
             originValid = false,
             originLatitudeDeg = 0.0, originLongitudeDeg = 0.0, originAltitudeMeters = 0.0,
+            baroActive = false,
         )
 
         /**
          * Unpacks the raw array returned by [NativeEngine.nativeGetState]:
          * [valid, px, py, pz, vx, vy, vz, positionUncertaintyMeters,
-         *  originValid, originLat, originLon, originAlt].
+         *  originValid, originLat, originLon, originAlt, baroActive].
          */
         fun fromNative(values: DoubleArray, timestampElapsedRealtimeNanos: Long): PositionUpdate {
-            if (values.size < 12) return INVALID
+            if (values.size < 13) return INVALID
             return PositionUpdate(
                 valid = values[0] != 0.0,
                 timestampElapsedRealtimeNanos = timestampElapsedRealtimeNanos,
@@ -64,6 +70,7 @@ data class PositionUpdate(
                 originLatitudeDeg = values[9],
                 originLongitudeDeg = values[10],
                 originAltitudeMeters = values[11],
+                baroActive = values[12] != 0.0,
             )
         }
     }

@@ -31,6 +31,10 @@ public:
     // Measurement update with a velocity fix (e.g. GPS speed/bearing), m/s, ENU.
     void updateVelocity(const Vector3& velocity, const Vector3& velocityStdDev);
 
+    // Measurement update for the Up axis alone (e.g. barometer-derived
+    // altitude, GPS-anchored -- see SensorEngine), meters.
+    void updateAltitude(double altitudeMeters, double altitudeStdDev);
+
     const Vector6& state() const { return x_; }
     const Matrix6& covariance() const { return P_; }
 
@@ -39,6 +43,7 @@ public:
 
 private:
     void updateGeneric3(const Vector3& z, const Vector3& stdDev, int stateOffset);
+    void updateScalar(int stateIndex, double measurement, double stdDev);
 
     Vector6 x_{};
     Matrix6 P_{};
