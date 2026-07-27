@@ -11,6 +11,7 @@
 #include "../attitude_estimator.h"
 #include "../geo_utils.h"
 #include "../kalman_filter.h"
+#include "../pdr_utils.h"
 
 namespace {
 
@@ -261,6 +262,29 @@ void testUpdateAltitudeConvergesTowardMeasurement() {
     expectNear(p[1], 0.0, 1e-9, "altitude update leaves north untouched");
 }
 
+void testWeinbergStepLengthMatchesFormulaWithinRange() {
+    // swingG = 1.0 (a 9.80665 m/s^2 swing): stepLength = K * 1^0.25 = K.
+    double result = androidfilter::weinbergStepLengthMeters(9.80665, 0.5);
+    expectNear(result, 0.5, 1e-9, "weinberg step length at 1g swing");
+}
+
+void testWeinbergStepLengthClampsToFloorForTinySwing() {
+    double result = androidfilter::weinbergStepLengthMeters(0.001, 0.5);
+    expectNear(result, 0.2, 1e-9, "weinberg step length floor for tiny swing");
+}
+
+void testWeinbergStepLengthClampsToCeilingForHugeSwing() {
+    double result = androidfilter::weinbergStepLengthMeters(1000000.0, 0.5);
+    expectNear(result, 2.0, 1e-9, "weinberg step length ceiling for huge swing");
+}
+
+void testWeinbergStepLengthHandlesNegativeSwingGracefully() {
+    // Shouldn't happen in practice (max >= min by construction) but guards
+    // against NaN from a fractional power of a negative base.
+    double result = androidfilter::weinbergStepLengthMeters(-5.0, 0.5);
+    expectNear(result, 0.2, 1e-9, "weinberg step length floor for negative input");
+}
+
 } // namespace
 
 int main() {
@@ -278,6 +302,10 @@ int main() {
     testPressureAltitudeIsZeroAtStandardSeaLevel();
     testPressureAltitudeRoundTripsThroughTheSameFormula();
     testUpdateAltitudeConvergesTowardMeasurement();
+    testWeinbergStepLengthMatchesFormulaWithinRange();
+    testWeinbergStepLengthClampsToFloorForTinySwing();
+    testWeinbergStepLengthClampsToCeilingForHugeSwing();
+    testWeinbergStepLengthHandlesNegativeSwingGracefully();
 
     if (gFailures == 0) {
         std::printf("All native core tests passed.\n");

@@ -58,6 +58,25 @@ frame, meters and m/s:
   ZUPT (a phone in a hand or pocket is never truly motionless mid-stride the
   way a shoe is during stance) -- it only catches the device actually
   stopping, not gait-cycle-level corrections while still walking.
+- **Step-based pedestrian dead reckoning (PDR)**: ZUPT covers being
+  stopped; this covers the opposite case, actually walking/running without
+  GPS, where unaided double-integration has *unbounded* speed/position
+  error. Each `TYPE_STEP_DETECTOR` event triggers a Weinberg (2002)
+  step-length estimate -- `stepLength = K * (aMax - aMin)^(1/4)`, from the
+  min/max vertical world-frame acceleration seen since the previous step
+  (`pdr_utils.cpp`, unit-tested standalone) -- divided by the step interval
+  to get an implied walking speed, applied as a Kalman velocity
+  pseudo-measurement. Deliberately corrects *speed only, not direction*:
+  heading already self-corrects continuously from the attitude source
+  (gravity + magnetometer, or the platform fusion) regardless of GPS, so
+  PDR doesn't need to touch it -- it only rescales the existing horizontal
+  velocity vector to the step-implied speed, and skips entirely while
+  current speed is too low (< 0.2 m/s) for its direction to mean anything.
+  This turns the unbounded quadratic-in-time error of pure double
+  integration into something closer to linear-in-distance-walked, at the
+  cost of using an uncalibrated, population-average step-length constant
+  (`kWeinbergStepLengthConstant = 0.5`) rather than one tuned to the actual
+  user's stride.
 - **Barometer (where present)**: pressure readings give a precise *relative*
   altitude -- a decent MEMS barometer resolves well under a meter of change
   -- but their absolute value drifts with local weather (a passing pressure
@@ -154,9 +173,14 @@ attitude source, the magnetometer is used uncalibrated (no hard/soft-iron
 correction), so yaw -- and therefore the *direction* of IMU-driven drift
 between GPS fixes -- can be off in magnetically noisy environments (this is
 specifically what `kPlatformRotationVector` avoids, see above); and
-indoors/without GPS beyond what ZUPT catches while stationary, the filter
-has no absolute reference and will drift like any pure INS while actually
-moving.
+indoors/without GPS, position accuracy while actually moving now rests on
+PDR's step-length model and the attitude source's heading rather than on
+any absolute reference -- ZUPT (stopped) and PDR (walking/running) between
+them bound *speed* fairly well, but nothing here independently corrects
+*heading* except the attitude source's own gravity/magnetometer (or
+platform-fusion) accuracy, so a sustained heading bias -- e.g. from a
+magnetic disturbance -- still steers the dead-reckoned path in a
+consistently wrong direction even though its pace stays about right.
 
 ## Using it from another app
 
@@ -219,7 +243,7 @@ tools) -- this repo was built and its native math tested in a sandbox with
 no Android SDK available, so the Gradle/CMake/NDK build itself has not been
 run end-to-end. What *has* been verified:
 
-- `app/src/main/cpp/{kalman_filter,attitude_estimator,geo_utils}.{h,cpp}`
+- `app/src/main/cpp/{kalman_filter,attitude_estimator,geo_utils,pdr_utils}.{h,cpp}`
   (the Android-independent math core) compile cleanly and pass the tests in
   `app/src/main/cpp/tests/` with a plain desktop C++17 compiler.
 - `sensor_engine.cpp`, `jni_bridge.cpp`, and `realtime_thread.cpp` (the
@@ -245,7 +269,7 @@ full Android build:
 ```sh
 cd app/src/main/cpp
 g++ -std=c++17 -O2 -Wall -Wextra \
-  tests/kalman_core_test.cpp kalman_filter.cpp attitude_estimator.cpp geo_utils.cpp \
+  tests/kalman_core_test.cpp kalman_filter.cpp attitude_estimator.cpp geo_utils.cpp pdr_utils.cpp \
   -o /tmp/kalman_core_test
 /tmp/kalman_core_test
 ```
@@ -257,7 +281,8 @@ app/src/main/cpp/
   linear_algebra.h        small Vector3/Matrix3/Vector6/Matrix6 math, header-only
   kalman_filter.{h,cpp}   6-state constant-acceleration position/velocity filter
   attitude_estimator.{h,cpp}  gyro+accel+mag complementary filter (DCM-based)
-  geo_utils.{h,cpp}       lat/lon <-> local ENU meters
+  geo_utils.{h,cpp}       lat/lon <-> local ENU meters, barometric pressure <-> altitude
+  pdr_utils.{h,cpp}       Weinberg step-length model for step-based dead reckoning
   realtime_thread.{h,cpp} best-effort thread priority elevation
   sensor_engine.{h,cpp}   NDK sensor read loop, owns the filter + attitude estimator
   jni_bridge.cpp          JNI entry points called from NativeEngine.kt

@@ -67,11 +67,14 @@ struct EngineSnapshot {
 // IMU sample.
 //
 // Between GPS fixes, a zero-velocity update bounds drift while the device
-// is detected as stationary (see threadMain's ZUPT block in the .cpp), and
-// a barometer (where present) refines the Up axis: pressure readings give a
-// precise *relative* altitude but drift in absolute terms with weather, so
-// they're periodically re-anchored (baroOffsetMeters_) against GPS altitude
-// whenever a reasonably accurate fix arrives -- see onGpsFix.
+// is detected as stationary (see threadMain's ZUPT block in the .cpp), a
+// step-based pedestrian-dead-reckoning speed correction bounds drift while
+// it's walking/running instead (see threadMain's PDR block, and
+// pdr_utils.h), and a barometer (where present) refines the Up axis:
+// pressure readings give a precise *relative* altitude but drift in
+// absolute terms with weather, so they're periodically re-anchored
+// (baroOffsetMeters_) against GPS altitude whenever a reasonably accurate
+// fix arrives -- see onGpsFix.
 class SensorEngine {
 public:
     SensorEngine();

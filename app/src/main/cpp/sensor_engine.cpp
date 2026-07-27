@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "pdr_utils.h"
 #include "realtime_thread.h"
 
 #define LOG_TAG "AndroidFilter"
@@ -52,6 +53,29 @@ constexpr double kMaxVerticalAccuracyForBaroCalibrationMeters = 15.0;
 // with its original, closely-spaced timestamps intact.
 constexpr double kSuspectedDropGapMultiplier = 3.0; // gap this many times the nominal interval looks like a drop
 constexpr double kGapWarningCooldownSeconds = 1.0; // avoid log-spamming logcat under sustained scheduling pressure
+
+// Step-based pedestrian dead reckoning (PDR). Unaided double-integration of
+// accelerometer readings has *unbounded* position/speed error while
+// walking -- nothing but GPS corrects it. Step-based PDR instead estimates
+// walking speed from step cadence and the Weinberg step-length model (see
+// pdr_utils.h), which grows roughly linearly with distance walked instead
+// of quadratically with time -- much better for a long GPS gap.
+//
+// This corrects only the *magnitude* of horizontal velocity, not its
+// direction: heading still comes from the attitude source (gravity +
+// magnetometer, or the platform fusion), which self-corrects continuously
+// regardless of GPS and doesn't need PDR's help for that. A step's
+// correction is skipped entirely while the filter's current horizontal
+// speed is too low for its direction to be a meaningful estimate of
+// which way to apply the corrected speed (see kPdrMinDirectionSpeedMps) --
+// this also means PDR only ever refines an already-moving estimate, it
+// can't bootstrap one from a standing start.
+constexpr double kWeinbergStepLengthConstant = 0.5; // meters; population-average default, not per-user calibrated
+constexpr double kMinStepIntervalSeconds = 0.2; // ~3Hz cap; faster looks like a spurious double-trigger
+constexpr double kMaxStepIntervalSeconds = 2.0; // slower looks like a fresh walking bout, not one stride
+constexpr double kPdrMinDirectionSpeedMps = 0.2; // below this, current velocity direction is too noisy to trust
+constexpr double kPdrSpeedRelativeStdDev = 0.20; // 20% of implied speed, 1-sigma -- uncalibrated step-length model
+constexpr double kPdrSpeedMinStdDev = 0.2; // m/s, floor for slow/short steps
 
 int32_t sampleIntervalUs(const ASensor* sensor) {
     int32_t minDelay = ASensor_getMinDelay(sensor);
@@ -270,6 +294,13 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
     int64_t lastZuptTimestampNs = 0;
     int64_t lastGapWarningNs = 0;
 
+    // PDR state: the min/max vertical world-frame acceleration seen since
+    // the last step, i.e. the current step's in-progress Weinberg swing
+    // window. Reset on every STEP_DETECTOR event.
+    double stepWindowMinVerticalAccel = 0.0;
+    double stepWindowMaxVerticalAccel = 0.0;
+    bool haveStepWindowSample = false;
+
     while (!stopRequested_.load()) {
         int ident = ALooper_pollOnce(1000 /* ms */, nullptr, nullptr, nullptr);
         if (ident < 0) continue; // timeout or transient error; loop back and check stopRequested_
@@ -308,7 +339,31 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                     break;
                 }
                 case ASENSOR_TYPE_STEP_DETECTOR: {
+                    double stepDt = lastStepTimestampNs == 0
+                        ? 0.0
+                        : static_cast<double>(event.timestamp - lastStepTimestampNs) / 1e9;
+
+                    if (haveState_ && haveStepWindowSample &&
+                        stepDt >= kMinStepIntervalSeconds && stepDt <= kMaxStepIntervalSeconds) {
+                        double swing = stepWindowMaxVerticalAccel - stepWindowMinVerticalAccel;
+                        double stepLength = weinbergStepLengthMeters(swing, kWeinbergStepLengthConstant);
+                        double impliedSpeed = stepLength / stepDt;
+
+                        Vector3 velocity = kalman_.velocity();
+                        double horizontalSpeed = std::sqrt(velocity[0] * velocity[0] + velocity[1] * velocity[1]);
+                        if (horizontalSpeed >= kPdrMinDirectionSpeedMps) {
+                            // Rescale the existing horizontal velocity to the
+                            // PDR-implied speed, keeping its direction as-is
+                            // (see the PDR comment block above for why).
+                            double scale = impliedSpeed / horizontalSpeed;
+                            Vector3 pdrVelocity{velocity[0] * scale, velocity[1] * scale, velocity[2]};
+                            double speedStd = std::max(kPdrSpeedMinStdDev, impliedSpeed * kPdrSpeedRelativeStdDev);
+                            kalman_.updateVelocity(pdrVelocity, {speedStd, speedStd, 50.0});
+                        }
+                    }
+
                     lastStepTimestampNs = event.timestamp;
+                    haveStepWindowSample = false;
                     break;
                 }
                 case ASENSOR_TYPE_PRESSURE: {
@@ -331,6 +386,18 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                     if (haveState_) {
                         Vector3 worldAccel = attitude_.rotateToWorld(accelReading);
                         worldAccel[2] -= kGravityMetersPerSecondSquared;
+
+                        // Track this step's vertical-acceleration swing for
+                        // the Weinberg step-length model (see the
+                        // STEP_DETECTOR case, which consumes and resets this).
+                        if (haveStepWindowSample) {
+                            stepWindowMinVerticalAccel = std::min(stepWindowMinVerticalAccel, worldAccel[2]);
+                            stepWindowMaxVerticalAccel = std::max(stepWindowMaxVerticalAccel, worldAccel[2]);
+                        } else {
+                            stepWindowMinVerticalAccel = worldAccel[2];
+                            stepWindowMaxVerticalAccel = worldAccel[2];
+                            haveStepWindowSample = true;
+                        }
 
                         double dt = lastAccelTimestampNs_ == 0
                             ? 0.0
