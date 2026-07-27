@@ -90,6 +90,24 @@ Kalman convergence once moving) corrects it quickly rather than the filter
 overtrusting a stale guess. There's still no way to start entirely offline
 with zero location history: some prior fix (live or cached) is required.
 
+### Detecting dropped sensor events
+
+`SensorEngine`'s read loop drains its `ASensorEventQueue` fully on every
+wake, so it never leaves available events unread -- but the NDK exposes no
+counter for events the HAL/kernel itself discarded before delivery (e.g. if
+this thread were ever starved long enough for the queue to fill). As a
+proxy, it compares each gyro/accelerometer sample's *hardware* timestamp
+gap against the interval actually requested via
+`ASensorEventQueue_setEventRate`: a gap more than 3x that interval means
+samples went missing upstream (a processing delay alone wouldn't produce
+this, since a delayed-but-not-dropped batch is still drained with its
+original, closely-spaced timestamps). A gap large enough to trip
+`kMaxPlausibleDtSeconds` (0.5s) is logged too, distinctly, since that
+interval's contribution to the filter is discarded outright rather than
+integrated. Both warnings go to logcat under tag `AndroidFilter`, rate-limited
+to once per second so sustained scheduling pressure doesn't turn the logging
+itself into a performance problem.
+
 **Known limitations**, worth knowing before relying on this for anything
 serious: the lat/lon-to-local-meters conversion (`geo_utils.cpp`) uses a
 flat-earth approximation good for the few-kilometer spans typical of a

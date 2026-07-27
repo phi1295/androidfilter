@@ -42,9 +42,44 @@ constexpr double kZuptVelocityStdDev = 0.08; // m/s, 1-sigma confidence in the "
 constexpr double kBaroAltitudeStdDev = 0.5; // m, 1-sigma confidence in a barometer-derived altitude update
 constexpr double kMaxVerticalAccuracyForBaroCalibrationMeters = 15.0;
 
+// Dropped-sensor-event detection. The NDK gives no direct drop counter, so
+// this is the best available signal: with the queue fully drained each poll
+// wake (see the loop below), consecutive samples of the same sensor should
+// land close to the interval requested via ASensorEventQueue_setEventRate.
+// A much larger gap between two *hardware* timestamps means samples went
+// missing between the sensor and us -- a processing delay alone wouldn't
+// show up here, since a delayed-but-not-dropped batch still gets drained
+// with its original, closely-spaced timestamps intact.
+constexpr double kSuspectedDropGapMultiplier = 3.0; // gap this many times the nominal interval looks like a drop
+constexpr double kGapWarningCooldownSeconds = 1.0; // avoid log-spamming logcat under sustained scheduling pressure
+
 int32_t sampleIntervalUs(const ASensor* sensor) {
     int32_t minDelay = ASensor_getMinDelay(sensor);
     return minDelay > 0 ? minDelay : kFallbackSampleIntervalUs;
+}
+
+// Logs (rate-limited) when an inter-sample gap suggests dropped events, or
+// when it's large enough to trip kMaxPlausibleDtSeconds and get skipped
+// outright rather than integrated. `lastWarningNs` is shared across sensor
+// types on purpose: a systemic scheduling problem tends to show up on more
+// than one at once, and one cooldown clock is enough to keep logging sane.
+void warnIfGapSuggestsDroppedEvents(const char* sensorName, double dtSeconds, double nominalIntervalSeconds,
+                                     int64_t nowNs, int64_t& lastWarningNs) {
+    bool tooStaleToIntegrate = dtSeconds >= kMaxPlausibleDtSeconds;
+    bool suspicious = !tooStaleToIntegrate && nominalIntervalSeconds > 0.0 &&
+        dtSeconds > nominalIntervalSeconds * kSuspectedDropGapMultiplier;
+    if (!tooStaleToIntegrate && !suspicious) return;
+
+    if (lastWarningNs != 0 && static_cast<double>(nowNs - lastWarningNs) / 1e9 < kGapWarningCooldownSeconds) return;
+    lastWarningNs = nowNs;
+
+    if (tooStaleToIntegrate) {
+        LOGW("%s: %.3fs gap exceeds plausible bound (%.3fs); this interval was not integrated into the filter",
+             sensorName, dtSeconds, kMaxPlausibleDtSeconds);
+    } else {
+        LOGW("%s: %.1fms gap vs ~%.1fms requested interval -- likely dropped sensor events upstream",
+             sensorName, dtSeconds * 1000.0, nominalIntervalSeconds * 1000.0);
+    }
 }
 } // namespace
 
@@ -190,6 +225,11 @@ void SensorEngine::threadMain(std::string packageName) {
         ASensorEventQueue_setEventRate(queue, pressure, sampleIntervalUs(pressure));
     }
 
+    // The interval we actually requested for each sensor, used only as the
+    // baseline for dropped-event gap detection above.
+    double accelNominalIntervalSeconds = sampleIntervalUs(accel) / 1e6;
+    double gyroNominalIntervalSeconds = sampleIntervalUs(gyro) / 1e6;
+
     Vector3 latestMag{1.0, 0.0, 0.0};
     bool haveMag = false;
 
@@ -201,6 +241,7 @@ void SensorEngine::threadMain(std::string packageName) {
     int64_t belowVarianceThresholdSinceNs = 0;
     int64_t lastStepTimestampNs = 0;
     int64_t lastZuptTimestampNs = 0;
+    int64_t lastGapWarningNs = 0;
 
     while (!stopRequested_.load()) {
         int ident = ALooper_pollOnce(1000 /* ms */, nullptr, nullptr, nullptr);
@@ -216,6 +257,10 @@ void SensorEngine::threadMain(std::string packageName) {
                         ? 0.0
                         : static_cast<double>(event.timestamp - lastGyroTimestampNs_) / 1e9;
                     lastGyroTimestampNs_ = event.timestamp;
+                    if (dt > 0.0) {
+                        warnIfGapSuggestsDroppedEvents(
+                            "gyroscope", dt, gyroNominalIntervalSeconds, event.timestamp, lastGapWarningNs);
+                    }
                     if (dt > 0.0 && dt < kMaxPlausibleDtSeconds) {
                         attitude_.predict(gyroReading, dt);
                     }
@@ -255,6 +300,10 @@ void SensorEngine::threadMain(std::string packageName) {
                             ? 0.0
                             : static_cast<double>(event.timestamp - lastAccelTimestampNs_) / 1e9;
                         lastAccelTimestampNs_ = event.timestamp;
+                        if (dt > 0.0) {
+                            warnIfGapSuggestsDroppedEvents(
+                                "accelerometer", dt, accelNominalIntervalSeconds, event.timestamp, lastGapWarningNs);
+                        }
                         if (dt > 0.0 && dt < kMaxPlausibleDtSeconds) {
                             kalman_.predict(worldAccel, dt, kAccelNoiseStdDev);
                         }
