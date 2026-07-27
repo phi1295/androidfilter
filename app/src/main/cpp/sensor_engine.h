@@ -70,11 +70,12 @@ struct EngineSnapshot {
 // is detected as stationary (see threadMain's ZUPT block in the .cpp), a
 // step-based pedestrian-dead-reckoning speed correction bounds drift while
 // it's walking/running instead (see threadMain's PDR block, and
-// pdr_utils.h), and a barometer (where present) refines the Up axis:
-// pressure readings give a precise *relative* altitude but drift in
-// absolute terms with weather, so they're periodically re-anchored
-// (baroOffsetMeters_) against GPS altitude whenever a reasonably accurate
-// fix arrives -- see onGpsFix.
+// pdr_utils.h), a barometer (where present) refines the Up axis: pressure
+// readings give a precise *relative* altitude but drift in absolute terms
+// with weather, so they're periodically re-anchored (baroOffsetMeters_)
+// against GPS altitude whenever a reasonably accurate fix arrives, and GPS
+// course-over-ground (when moving with a good fix) similarly re-anchors the
+// attitude estimate's yaw -- see onGpsFix for all three.
 class SensorEngine {
 public:
     SensorEngine();

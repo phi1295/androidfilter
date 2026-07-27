@@ -90,12 +90,31 @@ frame, meters and m/s:
   past what IMU-only vertical dead reckoning could hold. Devices without a
   barometer (common on budget phones) fall back to GPS/IMU-only altitude, as
   before; `PositionUpdate.baroActive` tells a consumer which is in effect.
+- **GPS-bearing yaw recalibration**: none of the above corrects *heading*,
+  only speed/altitude -- so `SensorEngine::onGpsFix` also compares GPS
+  course-over-ground to the Kalman filter's own dead-reckoned heading
+  whenever both are moving fast enough to be meaningful (GPS speed >= 1
+  m/s, current speed >= 0.2 m/s), and nudges the attitude estimate's yaw
+  (`AttitudeEstimator::rotateYaw`, 30% of the discrepancy per fix) toward
+  it. GPS course-over-ground is magnetometer-free *and* misalignment-free
+  -- it reflects actual direction of travel regardless of any magnetic
+  interference or however the phone happens to be oriented on the body --
+  so this fixes both the "uncalibrated magnetometer" limitation and the
+  "device orientation isn't direction of travel" problem PDR deliberately
+  didn't try to solve, at least during the fraction of time GPS is
+  actually available.
 
 Attitude (`attitude_estimator.cpp`) is, by default, a direction-cosine-matrix
 complementary filter: the gyroscope is integrated for fast response,
 continuously nudged back toward the absolute orientation implied by gravity
 (roll/pitch) and the magnetic field (yaw), so it doesn't drift like pure
-gyro integration would.
+gyro integration would. `correct()` also rejects the magnetometer reading
+outright (coasting on gyro alone for that sample) when its magnitude falls
+outside Earth's plausible field range (~15-90 uT, deliberately wider than
+the true ~25-65 uT range since there's no hard/soft-iron calibration to
+correct an uncalibrated baseline shift) -- a cheap guard against acute local
+interference (a speaker magnet, a steel desk, an elevator) contaminating
+the heading estimate.
 
 ### Attitude source: this app's filter, or the phone's own AHRS
 
@@ -170,17 +189,20 @@ serious: the lat/lon-to-local-meters conversion (`geo_utils.cpp`) uses a
 flat-earth approximation good for the few-kilometer spans typical of a
 walk/run, not long-range navigation; with the default `kComplementaryFilter`
 attitude source, the magnetometer is used uncalibrated (no hard/soft-iron
-correction), so yaw -- and therefore the *direction* of IMU-driven drift
-between GPS fixes -- can be off in magnetically noisy environments (this is
-specifically what `kPlatformRotationVector` avoids, see above); and
-indoors/without GPS, position accuracy while actually moving now rests on
-PDR's step-length model and the attitude source's heading rather than on
-any absolute reference -- ZUPT (stopped) and PDR (walking/running) between
-them bound *speed* fairly well, but nothing here independently corrects
-*heading* except the attitude source's own gravity/magnetometer (or
-platform-fusion) accuracy, so a sustained heading bias -- e.g. from a
-magnetic disturbance -- still steers the dead-reckoned path in a
-consistently wrong direction even though its pace stays about right.
+correction) beyond the plausible-magnitude rejection described above, so a
+*sustained* local disturbance can still bias yaw for as long as it lasts
+(this is specifically what `kPlatformRotationVector` mitigates, see above);
+GPS-bearing yaw recalibration only runs while GPS is actually available and
+moving fast enough (>= 1 m/s) for course-over-ground to be meaningful, so it
+can't help *during* a GPS gap, only leave heading better-calibrated going
+into one; and indoors/without GPS, position accuracy while actually moving
+rests on PDR's step-length model and whatever heading calibration was last
+achieved -- ZUPT (stopped) and PDR (walking/running) between them bound
+*speed* fairly well through a gap, but heading itself only gets corrected
+when GPS is present, so a heading bias that develops or persists entirely
+within a single GPS-less stretch (e.g. walking indoors from the start) will
+still steer the dead-reckoned path consistently wrong even though its pace
+stays about right.
 
 ## Using it from another app
 

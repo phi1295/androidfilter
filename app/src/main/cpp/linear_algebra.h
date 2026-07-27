@@ -117,6 +117,17 @@ inline Matrix3 orthonormalizeRows(const Matrix3& m) {
     return {{ {r0[0], r0[1], r0[2]}, {r1[0], r1[1], r1[2]}, {r2[0], r2[1], r2[2]} }};
 }
 
+// Wraps an angle in radians to (-pi, pi], with the boundary case (an exact
+// odd multiple of pi) always resolving to +pi rather than -pi, so it's
+// deterministic to test/compare against.
+inline double wrapAngleToPi(double angleRad) {
+    double twoPi = 2.0 * M_PI;
+    double wrapped = std::fmod(angleRad, twoPi);
+    if (wrapped > M_PI) wrapped -= twoPi;
+    if (wrapped <= -M_PI) wrapped += twoPi;
+    return wrapped;
+}
+
 // A rotation quaternion (x, y, z, w): applying it to a vector expressed in
 // frame A yields that vector's representation in frame B. Matches the
 // layout Android's TYPE_ROTATION_VECTOR sensor reports in its first four

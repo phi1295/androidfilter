@@ -139,9 +139,10 @@ void testAttitudeStaysIdentityWhenAlignedWithWorld() {
     androidfilter::AttitudeEstimator attitude;
 
     // Body frame == world frame: accel reads pure +Up gravity reaction,
-    // mag reads pure North.
+    // mag reads pure North. Magnitude (45 uT) is within correct()'s
+    // plausible-Earth-field gate; direction is what this test cares about.
     androidfilter::Vector3 accel{0.0, 0.0, 9.80665};
-    androidfilter::Vector3 mag{0.0, 1.0, 0.0};
+    androidfilter::Vector3 mag{0.0, 45.0, 0.0};
 
     for (int i = 0; i < 50; ++i) {
         attitude.predict({0.0, 0.0, 0.0}, 0.01); // no rotation
@@ -164,8 +165,9 @@ void testAttitudeGravityRemovalAfterYawRotation() {
     // Gravity reaction is unaffected by yaw, so accel is still (0,0,g).
     // Magnetic field (assumed pure North in world) now reads as pure East
     // in body coordinates for a 90-degree-yawed phone: mag_body = (1,0,0)*|B|.
+    // Magnitude (45 uT) is within correct()'s plausible-Earth-field gate.
     androidfilter::Vector3 accel{0.0, 0.0, 9.80665};
-    androidfilter::Vector3 mag{1.0, 0.0, 0.0};
+    androidfilter::Vector3 mag{45.0, 0.0, 0.0};
 
     for (int i = 0; i < 200; ++i) {
         attitude.correct(accel, mag, 0.05);
@@ -210,6 +212,84 @@ void testAttitudeSetRotationDirectlyIsUsedByRotateToWorld() {
     expectNear(world[0], 0.0, 1e-9, "setRotationDirectly east component");
     expectNear(world[1], 1.0, 1e-9, "setRotationDirectly north component");
     expectNear(world[2], 0.0, 1e-9, "setRotationDirectly up component");
+}
+
+void testWrapAngleToPiHandlesVariousRanges() {
+    expectNear(androidfilter::wrapAngleToPi(0.0), 0.0, 1e-9, "wrap zero");
+    expectNear(androidfilter::wrapAngleToPi(0.1), 0.1, 1e-9, "small angle unchanged");
+    expectNear(androidfilter::wrapAngleToPi(3.0 * M_PI / 2.0), -M_PI / 2.0, 1e-9, "wrap 270 degrees positive");
+    expectNear(androidfilter::wrapAngleToPi(-3.0 * M_PI / 2.0), M_PI / 2.0, 1e-9, "wrap -270 degrees");
+    expectNear(androidfilter::wrapAngleToPi(M_PI), M_PI, 1e-9, "wrap exactly pi stays pi");
+    expectNear(androidfilter::wrapAngleToPi(3.0 * M_PI), M_PI, 1e-9, "wrap 3pi to pi");
+}
+
+void testRotateYawRotatesHeadingByGivenAngle() {
+    androidfilter::AttitudeEstimator attitude; // starts at identity
+
+    // Identity means body axes == world axes initially, so body-frame
+    // "East" (1,0,0) starts out pointing world East (bearing 90 degrees).
+    // Rotating yaw by +90 degrees, bearing-style (clockwise from North),
+    // should move that to bearing 180 degrees, i.e. world South --
+    // clockwise order is North -> East -> South -> West.
+    attitude.rotateYaw(M_PI / 2.0);
+
+    auto world = attitude.rotateToWorld({1.0, 0.0, 0.0});
+    expectNear(world[0], 0.0, 1e-9, "rotateYaw east component");
+    expectNear(world[1], -1.0, 1e-9, "rotateYaw north component");
+    expectNear(world[2], 0.0, 1e-9, "rotateYaw up component");
+}
+
+void testRotateYawPreservesVerticalComponent() {
+    androidfilter::AttitudeEstimator attitude;
+    // Tilt the device by 30 degrees (about the Y axis), built via
+    // setRotationDirectly like a platform rotation-vector sample would.
+    double half = (30.0 * M_PI / 180.0) / 2.0;
+    androidfilter::Quaternion tilt{0.0, std::sin(half), 0.0, std::cos(half)};
+    attitude.setRotationDirectly(androidfilter::toRotationMatrix(tilt));
+
+    androidfilter::Vector3 bodyVector{0.3, -0.5, 0.8}; // arbitrary, not axis-aligned
+    auto before = attitude.rotateToWorld(bodyVector);
+    attitude.rotateYaw(0.7); // arbitrary yaw correction
+    auto after = attitude.rotateToWorld(bodyVector);
+
+    // A pure yaw correction changes East/North but must leave the Up
+    // (world-Z) component of any rotated vector exactly alone -- that's
+    // what makes it safe to apply without disturbing the gravity-derived
+    // roll/pitch estimate.
+    expectNear(after[2], before[2], 1e-9, "rotateYaw preserves vertical component");
+    bool horizontalChanged = std::fabs(after[0] - before[0]) > 1e-6 || std::fabs(after[1] - before[1]) > 1e-6;
+    if (!horizontalChanged) {
+        std::fprintf(stderr, "FAIL: rotateYaw did not change horizontal components\n");
+        ++gFailures;
+    }
+}
+
+void testAttitudeCorrectRejectsImplausibleMagneticMagnitude() {
+    androidfilter::AttitudeEstimator attitude;
+    // Start tilted so a rejected correct() call has something to (wrongly)
+    // leave unchanged, and a correctly-applied one would visibly move it.
+    androidfilter::Quaternion tilt{0.0, std::sin(M_PI / 4.0), 0.0, std::cos(M_PI / 4.0)};
+    attitude.setRotationDirectly(androidfilter::toRotationMatrix(tilt));
+    auto before = attitude.rotationBodyToWorld();
+
+    // Magnitude way outside Earth's field (e.g. right next to a magnet).
+    attitude.correct({0.0, 0.0, 9.80665}, {500.0, 0.0, 0.0}, 0.5);
+    auto afterDisturbed = attitude.rotationBodyToWorld();
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            expectNear(afterDisturbed[i][j], before[i][j], 1e-12, "correct() no-ops on implausible field magnitude");
+
+    // A plausible-magnitude reading should actually move the estimate.
+    attitude.correct({0.0, 0.0, 9.80665}, {0.0, 45.0, 0.0}, 0.5);
+    auto afterPlausible = attitude.rotationBodyToWorld();
+    bool changed = false;
+    for (int i = 0; i < 3 && !changed; ++i)
+        for (int j = 0; j < 3 && !changed; ++j)
+            if (std::fabs(afterPlausible[i][j] - before[i][j]) > 1e-6) changed = true;
+    if (!changed) {
+        std::fprintf(stderr, "FAIL: correct() did not apply a plausible-magnitude reading\n");
+        ++gFailures;
+    }
 }
 
 void testGeoUtilsOriginIsZero() {
@@ -297,6 +377,10 @@ int main() {
     testAttitudeGravityRemovalAfterYawRotation();
     testQuaternionToRotationMatrixMatchesClosedFormZRotation();
     testAttitudeSetRotationDirectlyIsUsedByRotateToWorld();
+    testWrapAngleToPiHandlesVariousRanges();
+    testRotateYawRotatesHeadingByGivenAngle();
+    testRotateYawPreservesVerticalComponent();
+    testAttitudeCorrectRejectsImplausibleMagneticMagnitude();
     testGeoUtilsOriginIsZero();
     testGeoUtilsOneDegreeNorthIsRoughly111km();
     testPressureAltitudeIsZeroAtStandardSeaLevel();

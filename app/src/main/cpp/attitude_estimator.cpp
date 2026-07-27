@@ -1,6 +1,21 @@
 #include "attitude_estimator.h"
 
+#include <cmath>
+
 namespace androidfilter {
+
+namespace {
+// Earth's magnetic field strength is roughly 25-65 uT globally (weakest
+// near the equator/South Atlantic Anomaly, strongest near the magnetic
+// poles). These bounds are deliberately wider than that -- this class does
+// no hard/soft-iron calibration, so an uncalibrated reading's *baseline*
+// magnitude can already be shifted somewhat even with no local
+// interference at all; the goal here is only to catch genuinely gross
+// disturbances (being right next to a speaker magnet, a steel desk, an
+// elevator), not to substitute for real calibration.
+constexpr double kMinPlausibleMagneticFieldMicroTesla = 15.0;
+constexpr double kMaxPlausibleMagneticFieldMicroTesla = 90.0;
+} // namespace
 
 AttitudeEstimator::AttitudeEstimator() : r_(identity3()) {}
 
@@ -21,6 +36,12 @@ void AttitudeEstimator::predict(const Vector3& gyroRadPerSec, double dtSeconds) 
 
 void AttitudeEstimator::correct(const Vector3& accelBody, const Vector3& magBody, double gain) {
     if (norm(accelBody) < 1e-6) return; // no usable gravity reference
+
+    double magMagnitude = norm(magBody);
+    if (magMagnitude < kMinPlausibleMagneticFieldMicroTesla || magMagnitude > kMaxPlausibleMagneticFieldMicroTesla) {
+        return; // looks like local magnetic interference, not Earth's field; coast on gyro instead
+    }
+
     Vector3 up = normalized(accelBody);
 
     // East = normalize(mag x up): the component of the magnetic field
@@ -40,6 +61,29 @@ void AttitudeEstimator::correct(const Vector3& accelBody, const Vector3& magBody
 
     Matrix3 blended = add(scale(1.0 - gain, r_), scale(gain, reference));
     r_ = orthonormalizeRows(blended);
+}
+
+void AttitudeEstimator::rotateYaw(double deltaRad) {
+    // Left-multiplying by a rotation about the world Up axis re-rotates the
+    // *output* (world-frame) side of r_'s mapping, which leaves r_'s Up row
+    // completely unchanged: for any body vector v, ((correction * r_) * v)
+    // has the same Up/Z component as (r_ * v), since a rotation about Z
+    // never touches a vector's Z component. Everything else (East/North)
+    // does rotate, by deltaRad -- that's the correction.
+    //
+    // The sign here matches "bearing" convention (clockwise from North,
+    // i.e. heading = atan2(east, north)) rather than the standard
+    // mathematical CCW-about-Z convention, so that
+    // rotateYaw(bearingRad - currentHeadingRad) moves the estimate directly
+    // toward bearingRad -- see SensorEngine::onGpsFix, the only caller.
+    double c = std::cos(deltaRad);
+    double s = std::sin(deltaRad);
+    Matrix3 correction{{
+        {c, s, 0.0},
+        {-s, c, 0.0},
+        {0.0, 0.0, 1.0}
+    }};
+    r_ = orthonormalizeRows(multiply(correction, r_));
 }
 
 void AttitudeEstimator::setRotationDirectly(const Matrix3& rotationBodyToWorld) {

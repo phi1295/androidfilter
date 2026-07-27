@@ -77,6 +77,21 @@ constexpr double kPdrMinDirectionSpeedMps = 0.2; // below this, current velocity
 constexpr double kPdrSpeedRelativeStdDev = 0.20; // 20% of implied speed, 1-sigma -- uncalibrated step-length model
 constexpr double kPdrSpeedMinStdDev = 0.2; // m/s, floor for slow/short steps
 
+// GPS-bearing yaw recalibration. Analogous to the barometer's
+// baroOffsetMeters_ re-anchoring: the attitude estimate's yaw is otherwise
+// only ever corrected by the magnetometer (or platform fusion), which can
+// carry a persistent bias from local interference *and* has no way to know
+// about any fixed misalignment between the device's own orientation and
+// the direction the person is actually moving (phone in a pocket at an
+// angle, etc.). GPS course-over-ground sidesteps both problems: it's a
+// magnetometer-free, misalignment-free measurement of the *actual*
+// direction of travel, available whenever moving with a good fix. Compare
+// it to the Kalman filter's own (attitude-driven) dead-reckoned heading and
+// nudge the attitude estimate's yaw toward it -- see
+// AttitudeEstimator::rotateYaw.
+constexpr double kMinGpsSpeedForHeadingCorrectionMps = 1.0; // below this, GPS course-over-ground is typically noisy
+constexpr double kGpsHeadingCorrectionGain = 0.3; // fraction of the discrepancy corrected per fix, not a full snap
+
 int32_t sampleIntervalUs(const ASensor* sensor) {
     int32_t minDelay = ASensor_getMinDelay(sensor);
     return minDelay > 0 ? minDelay : kFallbackSampleIntervalUs;
@@ -175,6 +190,25 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
             speedMetersPerSecond * std::cos(bearingRad),
             0.0
         };
+
+        // Recalibrate the attitude estimate's yaw against GPS
+        // course-over-ground *before* this fix's velocity update below,
+        // comparing GPS bearing to our own dead-reckoned heading as it
+        // stood prior to this fix (using the post-update value would just
+        // compare GPS to itself). Both this fix's speed and our own current
+        // speed need to be high enough for their respective headings to be
+        // meaningful rather than noise.
+        if (speedMetersPerSecond >= kMinGpsSpeedForHeadingCorrectionMps) {
+            Vector3 currentVelocity = kalman_.velocity();
+            double currentHorizontalSpeed =
+                std::sqrt(currentVelocity[0] * currentVelocity[0] + currentVelocity[1] * currentVelocity[1]);
+            if (currentHorizontalSpeed >= kPdrMinDirectionSpeedMps) {
+                double estimatedHeadingRad = std::atan2(currentVelocity[0], currentVelocity[1]);
+                double headingErrorRad = wrapAngleToPi(bearingRad - estimatedHeadingRad);
+                attitude_.rotateYaw(kGpsHeadingCorrectionGain * headingErrorRad);
+            }
+        }
+
         double speedStd = std::max(0.3, static_cast<double>(speedAccuracyMetersPerSecond));
         Vector3 velocityStdDev{speedStd, speedStd, speedStd * 4.0}; // no vertical speed signal from GPS bearing/speed
         kalman_.updateVelocity(velocity, velocityStdDev);
