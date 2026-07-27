@@ -91,6 +91,34 @@ void testConstantAccelerationMatchesKinematics() {
     expectNear(v[1], expectedVel, expectedVel * 0.01, "constant-accel velocity (north)");
 }
 
+void testRepeatedVelocityUpdatesConvergeTowardZero() {
+    // Mirrors what SensorEngine's stationary zero-velocity update (ZUPT) does:
+    // repeated {0,0,0} velocity pseudo-measurements should pull an existing
+    // velocity estimate down toward zero without a single update slamming it
+    // there (each individual updateVelocity() call uses a fairly tight but
+    // non-zero measurement std dev, same as kZuptVelocityStdDev).
+    androidfilter::KalmanFilter6D kf;
+    androidfilter::Vector6 initState{0, 0, 0, 1.5, -0.8, 0.0};
+    androidfilter::Matrix6 initCov{};
+    for (int i = 0; i < 6; ++i) initCov[i][i] = 4.0; // fairly uncertain velocity
+    kf.reset(initState, initCov);
+
+    androidfilter::Vector3 zuptStdDev{0.08, 0.08, 0.08};
+    auto vBefore = kf.velocity();
+
+    for (int i = 0; i < 20; ++i) {
+        kf.updateVelocity({0.0, 0.0, 0.0}, zuptStdDev);
+    }
+
+    auto vAfter = kf.velocity();
+    expectNear(vAfter[0], 0.0, 0.05, "ZUPT-style convergence, east velocity");
+    expectNear(vAfter[1], 0.0, 0.05, "ZUPT-style convergence, north velocity");
+    if (std::fabs(vAfter[0]) >= std::fabs(vBefore[0])) {
+        std::fprintf(stderr, "FAIL: velocity did not move toward zero after repeated ZUPT updates\n");
+        ++gFailures;
+    }
+}
+
 void testPositionUpdatePullsEstimateTowardMeasurement() {
     androidfilter::KalmanFilter6D kf;
     androidfilter::Vector6 initState{}; // at origin
@@ -172,6 +200,7 @@ int main() {
     testStationaryFilterStaysNearZero();
     testConstantVelocityIntegratesCorrectly();
     testConstantAccelerationMatchesKinematics();
+    testRepeatedVelocityUpdatesConvergeTowardZero();
     testPositionUpdatePullsEstimateTowardMeasurement();
     testAttitudeStaysIdentityWhenAlignedWithWorld();
     testAttitudeGravityRemovalAfterYawRotation();

@@ -44,8 +44,20 @@ frame, meters and m/s:
   (`kalman_filter.cpp`) at IMU rate (up to the device's max sensor rate).
 - **Correction**: GPS fixes (position, and speed+bearing when available)
   pull the estimate back toward ground truth at whatever rate the GPS
-  provider delivers (typically ~1 Hz). The *first* GPS fix anchors the local
-  ENU origin for that tracking session and seeds the filter's initial state.
+  provider delivers (typically ~1 Hz). The *first* fix anchors the local ENU
+  origin for that tracking session and seeds the filter's initial state --
+  see "Starting without a live GPS fix" below for how that first fix is
+  obtained.
+- **Zero-velocity update (ZUPT)**: between GPS fixes, if the accelerometer
+  magnitude's rolling variance stays below a threshold for ~0.75s (and, on
+  devices with a step-counter sensor, no step landed in that window), the
+  device is treated as stationary and a `{0,0,0}` velocity pseudo-measurement
+  is applied. This bounds drift for the common "stopped at a light / paused"
+  case, which would otherwise accumulate silently from accelerometer bias
+  during a GPS gap. It is *not* the classic foot-mounted-IMU stance-phase
+  ZUPT (a phone in a hand or pocket is never truly motionless mid-stride the
+  way a shoe is during stance) -- it only catches the device actually
+  stopping, not gait-cycle-level corrections while still walking.
 
 Attitude (`attitude_estimator.cpp`) is a direction-cosine-matrix
 complementary filter: the gyroscope is integrated for fast response,
@@ -53,14 +65,27 @@ continuously nudged back toward the absolute orientation implied by gravity
 (roll/pitch) and the magnetic field (yaw), so it doesn't drift like pure
 gyro integration would.
 
+### Starting without a live GPS fix
+
+`LocationBridge` seeds the filter from the platform's cached last-known
+location (checking GPS and network providers) if one exists and is younger
+than 15 minutes, rather than always blocking on a fresh live fix. Since a
+cached fix might be stale, its position uncertainty is inflated by how far
+the device could plausibly have moved since (assuming up to ~12 m/s, a brisk
+run/cycling pace) -- so if it's wrong, the first live GPS fix (or ordinary
+Kalman convergence once moving) corrects it quickly rather than the filter
+overtrusting a stale guess. There's still no way to start entirely offline
+with zero location history: some prior fix (live or cached) is required.
+
 **Known limitations**, worth knowing before relying on this for anything
 serious: the lat/lon-to-local-meters conversion (`geo_utils.cpp`) uses a
 flat-earth approximation good for the few-kilometer spans typical of a
 walk/run, not long-range navigation; the magnetometer is used uncalibrated
 (no hard/soft-iron correction), so yaw -- and therefore the *direction* of
 IMU-driven drift between GPS fixes -- can be off in magnetically noisy
-environments; and indoors/without GPS the filter has no absolute reference
-at all and will drift like any pure INS.
+environments; and indoors/without GPS beyond what ZUPT catches while
+stationary, the filter has no absolute reference and will drift like any
+pure INS while actually moving.
 
 ## Using it from another app
 

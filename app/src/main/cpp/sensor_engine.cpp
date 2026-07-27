@@ -22,6 +22,18 @@ constexpr double kAccelNoiseStdDev = 0.35; // m/s^2, typical phone MEMS accelero
 constexpr double kAttitudeCorrectionGain = 0.02; // complementary-filter blend per accel/mag sample
 constexpr double kMaxPlausibleDtSeconds = 0.5; // guards against a stale/garbage timestamp delta
 
+// Zero-velocity update (ZUPT) tuning. This detects the device being
+// stationary -- not a per-footfall stance phase, which is a foot-mounted-IMU
+// technique that doesn't apply to a phone in a hand or pocket -- and pulls
+// the filter's velocity estimate back toward zero while it holds, which
+// bounds drift for the common "stopped at a light / paused" case that would
+// otherwise silently accumulate from accelerometer bias during a GPS gap.
+constexpr double kVarianceTimeConstantSeconds = 0.3; // smoothing window for the |accel| variance estimate
+constexpr double kStationaryVarianceThreshold = 0.35; // (m/s^2)^2; below this, treat the device as quiescent
+constexpr double kStationaryMinDurationSeconds = 0.75; // sustained quiescence required before triggering
+constexpr double kZuptIntervalSeconds = 0.2; // minimum gap between ZUPT corrections (they're not iid faster than this)
+constexpr double kZuptVelocityStdDev = 0.08; // m/s, 1-sigma confidence in the "velocity is zero" pseudo-measurement
+
 int32_t sampleIntervalUs(const ASensor* sensor) {
     int32_t minDelay = ASensor_getMinDelay(sensor);
     return minDelay > 0 ? minDelay : kFallbackSampleIntervalUs;
@@ -119,6 +131,10 @@ void SensorEngine::threadMain(std::string packageName) {
     const ASensor* accel = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_ACCELEROMETER);
     const ASensor* gyro = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_GYROSCOPE);
     const ASensor* mag = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_MAGNETIC_FIELD);
+    // Optional: used only to corroborate stationary detection for the ZUPT
+    // below (suppress it if a step landed a moment ago even if variance
+    // briefly dipped mid-stride). Not every device exposes this sensor.
+    const ASensor* stepDetector = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_STEP_DETECTOR);
 
     if (!accel || !gyro) {
         LOGW("Missing accelerometer or gyroscope; dead reckoning requires both");
@@ -140,9 +156,22 @@ void SensorEngine::threadMain(std::string packageName) {
         ASensorEventQueue_enableSensor(queue, mag);
         ASensorEventQueue_setEventRate(queue, mag, sampleIntervalUs(mag));
     }
+    if (stepDetector) {
+        ASensorEventQueue_enableSensor(queue, stepDetector);
+        ASensorEventQueue_setEventRate(queue, stepDetector, sampleIntervalUs(stepDetector));
+    }
 
     Vector3 latestMag{1.0, 0.0, 0.0};
     bool haveMag = false;
+
+    // ZUPT state: purely internal to this thread's algorithm, never touched
+    // from onGpsFix/snapshot(), so it doesn't need to live behind mutex_.
+    double accelMagnitudeMean = kGravityMetersPerSecondSquared;
+    double accelMagnitudeMeanSq = kGravityMetersPerSecondSquared * kGravityMetersPerSecondSquared;
+    int64_t lastVarianceTimestampNs = 0;
+    int64_t belowVarianceThresholdSinceNs = 0;
+    int64_t lastStepTimestampNs = 0;
+    int64_t lastZuptTimestampNs = 0;
 
     while (!stopRequested_.load()) {
         int ident = ALooper_pollOnce(1000 /* ms */, nullptr, nullptr, nullptr);
@@ -168,6 +197,10 @@ void SensorEngine::threadMain(std::string packageName) {
                     haveMag = true;
                     break;
                 }
+                case ASENSOR_TYPE_STEP_DETECTOR: {
+                    lastStepTimestampNs = event.timestamp;
+                    break;
+                }
                 case ASENSOR_TYPE_ACCELEROMETER: {
                     Vector3 accelReading{event.vector.x, event.vector.y, event.vector.z};
                     if (haveMag) {
@@ -183,6 +216,43 @@ void SensorEngine::threadMain(std::string packageName) {
                         lastAccelTimestampNs_ = event.timestamp;
                         if (dt > 0.0 && dt < kMaxPlausibleDtSeconds) {
                             kalman_.predict(worldAccel, dt, kAccelNoiseStdDev);
+                        }
+
+                        // Update the rolling |accel| variance estimate and, if it's
+                        // stayed low long enough with no recent step, apply a
+                        // zero-velocity pseudo-measurement.
+                        double magnitude = norm(accelReading);
+                        double varianceDt = lastVarianceTimestampNs == 0
+                            ? 0.0
+                            : static_cast<double>(event.timestamp - lastVarianceTimestampNs) / 1e9;
+                        lastVarianceTimestampNs = event.timestamp;
+                        if (varianceDt > 0.0 && varianceDt < kMaxPlausibleDtSeconds) {
+                            double alpha = 1.0 - std::exp(-varianceDt / kVarianceTimeConstantSeconds);
+                            accelMagnitudeMean += alpha * (magnitude - accelMagnitudeMean);
+                            accelMagnitudeMeanSq += alpha * (magnitude * magnitude - accelMagnitudeMeanSq);
+                        }
+                        double variance = std::max(0.0, accelMagnitudeMeanSq - accelMagnitudeMean * accelMagnitudeMean);
+
+                        if (variance < kStationaryVarianceThreshold) {
+                            if (belowVarianceThresholdSinceNs == 0) belowVarianceThresholdSinceNs = event.timestamp;
+                        } else {
+                            belowVarianceThresholdSinceNs = 0;
+                        }
+
+                        bool quiescentLongEnough = belowVarianceThresholdSinceNs != 0 &&
+                            static_cast<double>(event.timestamp - belowVarianceThresholdSinceNs) / 1e9 >=
+                                kStationaryMinDurationSeconds;
+                        bool recentStep = lastStepTimestampNs != 0 &&
+                            static_cast<double>(event.timestamp - lastStepTimestampNs) / 1e9 <
+                                kStationaryMinDurationSeconds;
+                        bool zuptDue = lastZuptTimestampNs == 0 ||
+                            static_cast<double>(event.timestamp - lastZuptTimestampNs) / 1e9 >= kZuptIntervalSeconds;
+
+                        if (quiescentLongEnough && !recentStep && zuptDue) {
+                            kalman_.updateVelocity(
+                                {0.0, 0.0, 0.0},
+                                {kZuptVelocityStdDev, kZuptVelocityStdDev, kZuptVelocityStdDev});
+                            lastZuptTimestampNs = event.timestamp;
                         }
                     }
                     break;

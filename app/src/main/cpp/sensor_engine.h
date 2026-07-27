@@ -40,6 +40,9 @@ struct EngineSnapshot {
 // thread the location callback runs on, and are applied directly under
 // `mutex_`, which also guards the state the sensor thread reads/writes each
 // IMU sample.
+//
+// Between GPS fixes, a zero-velocity update bounds drift while the device
+// is detected as stationary (see threadMain's ZUPT block in the .cpp).
 class SensorEngine {
 public:
     SensorEngine();
