@@ -1,0 +1,120 @@
+#pragma once
+
+#include <array>
+#include <cmath>
+
+namespace androidfilter {
+
+using Vector3 = std::array<double, 3>;
+using Vector6 = std::array<double, 6>;
+using Matrix3 = std::array<std::array<double, 3>, 3>;
+using Matrix6 = std::array<std::array<double, 6>, 6>;
+
+inline Vector3 operator+(const Vector3& a, const Vector3& b) {
+    return {a[0] + b[0], a[1] + b[1], a[2] + b[2]};
+}
+
+inline Vector3 operator-(const Vector3& a, const Vector3& b) {
+    return {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+}
+
+inline Vector3 operator*(double s, const Vector3& a) {
+    return {s * a[0], s * a[1], s * a[2]};
+}
+
+inline double dot(const Vector3& a, const Vector3& b) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+inline Vector3 cross(const Vector3& a, const Vector3& b) {
+    return {
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0]
+    };
+}
+
+inline double norm(const Vector3& a) {
+    return std::sqrt(dot(a, a));
+}
+
+inline Vector3 normalized(const Vector3& a) {
+    double n = norm(a);
+    if (n < 1e-12) return {0.0, 0.0, 0.0};
+    return {a[0] / n, a[1] / n, a[2] / n};
+}
+
+inline Matrix3 identity3() {
+    return {{ {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0} }};
+}
+
+inline Matrix3 multiply(const Matrix3& a, const Matrix3& b) {
+    Matrix3 r{};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            double sum = 0.0;
+            for (int k = 0; k < 3; ++k) sum += a[i][k] * b[k][j];
+            r[i][j] = sum;
+        }
+    return r;
+}
+
+inline Vector3 multiply(const Matrix3& m, const Vector3& v) {
+    return {
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2]
+    };
+}
+
+inline Matrix3 add(const Matrix3& a, const Matrix3& b) {
+    Matrix3 r{};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) r[i][j] = a[i][j] + b[i][j];
+    return r;
+}
+
+inline Matrix3 scale(double s, const Matrix3& a) {
+    Matrix3 r{};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) r[i][j] = s * a[i][j];
+    return r;
+}
+
+// Inverse of a 3x3 matrix via the adjugate method. Falls back to the
+// identity for (near-)singular input; callers only ever invert innovation
+// covariances that are positive definite as long as measurement noise is
+// nonzero, so this only guards against a degenerate zero-noise call.
+inline Matrix3 invert(const Matrix3& m) {
+    double det =
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
+        m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+        m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if (std::fabs(det) < 1e-12) return identity3();
+    double invDet = 1.0 / det;
+    Matrix3 r{};
+    r[0][0] = (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * invDet;
+    r[0][1] = -(m[0][1] * m[2][2] - m[0][2] * m[2][1]) * invDet;
+    r[0][2] = (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * invDet;
+    r[1][0] = -(m[1][0] * m[2][2] - m[1][2] * m[2][0]) * invDet;
+    r[1][1] = (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * invDet;
+    r[1][2] = -(m[0][0] * m[1][2] - m[0][2] * m[1][0]) * invDet;
+    r[2][0] = (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * invDet;
+    r[2][1] = -(m[0][0] * m[2][1] - m[0][1] * m[2][0]) * invDet;
+    r[2][2] = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * invDet;
+    return r;
+}
+
+// Re-orthonormalizes a near-orthogonal matrix (rows treated as axes) via
+// Gram-Schmidt. Needed after integrating/blending rotation matrices, neither
+// of which preserves orthonormality on its own.
+inline Matrix3 orthonormalizeRows(const Matrix3& m) {
+    Vector3 r0 = normalized({m[0][0], m[0][1], m[0][2]});
+    Vector3 r1 = {m[1][0], m[1][1], m[1][2]};
+    r1 = r1 - dot(r1, r0) * r0;
+    r1 = normalized(r1);
+    Vector3 r2 = cross(r0, r1);
+    return {{ {r0[0], r0[1], r0[2]}, {r1[0], r1[1], r1[2]}, {r2[0], r2[1], r2[2]} }};
+}
+
+} // namespace androidfilter

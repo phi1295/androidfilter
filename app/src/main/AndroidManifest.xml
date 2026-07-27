@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Lets the sensor engine sample the IMU faster than the default 200Hz
+         cap that Android 12+ otherwise imposes without this permission. -->
+    <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
+    <!-- Used only to launch Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+         from a user-initiated button; Play policy restricts this to apps whose
+         core function needs uninterrupted background operation (nav/tracking
+         apps like this one qualify), so keep the user-facing button rather than
+         requesting the exemption automatically on launch. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <uses-feature android:name="android.hardware.sensor.accelerometer" android:required="true" />
+    <uses-feature android:name="android.hardware.sensor.gyroscope" android:required="true" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="true" />
+
+    <!-- Any app can hold this permission (protectionLevel "normal" is granted
+         automatically at install time, no runtime prompt) -- it exists to gate
+         DeadReckoningService's exported binding, not to restrict who may use
+         it. See README.md for how a third-party app binds to the service. -->
+    <permission
+        android:name="com.androidfilter.app.permission.BIND_POSITION_SERVICE"
+        android:protectionLevel="normal" />
+
+    <application
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="@string/app_name"
+        android:theme="@style/Theme.AndroidFilter">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Exported so any app on the device can bind and consume position
+             updates (see README.md); android:permission requires the caller
+             to hold BIND_POSITION_SERVICE, declared above. -->
+        <service
+            android:name=".DeadReckoningService"
+            android:exported="true"
+            android:permission="com.androidfilter.app.permission.BIND_POSITION_SERVICE"
+            android:foregroundServiceType="location">
+            <intent-filter>
+                <action android:name="com.androidfilter.app.action.BIND_DEAD_RECKONING" />
+            </intent-filter>
+        </service>
+
+    </application>
+
+</manifest>

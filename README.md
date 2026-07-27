@@ -1,0 +1,179 @@
+# AndroidFilter
+
+A native (C++) IMU + GPS dead-reckoning Kalman filter for Android, built so
+that Android's own process/thread scheduling can't degrade it, and exposed
+so **any app on the device** can consume its position/velocity output
+without running its own copy of the fusion engine.
+
+## Why native code, specifically
+
+"Run outside the Android OS" isn't literally possible for a normal app
+without rooted/custom hardware (see the CHRE alternative below), but the
+underlying goal -- keep the filter from being throttled or deprioritized --
+is achievable within a regular app:
+
+| Concern | Mitigation | Where |
+|---|---|---|
+| Dalvik/ART GC pauses and JIT warmup jitter | Filter math and the IMU read loop are pure C++ (NDK), not Kotlin | `app/src/main/cpp/` |
+| Per-sample JNI/Java sensor callback overhead | Reads the IMU via the NDK's `ASensorManager`/`ALooper` C API directly, not `android.hardware.SensorManager` | `sensor_engine.cpp` |
+| CPU scheduler starving the filter thread under load | Sensor thread requests `SCHED_FIFO`, falling back to the highest "nice" priority apps can set without special permission | `realtime_thread.cpp` |
+| Doze / App Standby freezing the process in the background | Runs inside a foreground service (`FOREGROUND_SERVICE_TYPE_LOCATION`), which keeps the process at `FOREGROUND` importance | `DeadReckoningService.kt` |
+| Battery-saver-driven CPU/network restrictions | User-triggered `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` shortcut | `MainActivity.kt` |
+| Thermal CPU frequency throttling under sustained load | `Window.setSustainedPerformanceMode(true)` | `MainActivity.kt` |
+
+None of these is a hard real-time guarantee -- a non-privileged app can't get
+true `SCHED_FIFO` on stock Android, and Doze/thermal policy is ultimately the
+OS's call. They're the full set of levers a normal (non-rooted, non-system)
+app actually has.
+
+**The one architecture that gets you fully off the main AP/Android OS** is a
+[CHRE](https://source.android.com/docs/core/interaction/contexthub) nanoapp
+running on the phone's dedicated low-power sensor hub/DSP. That requires
+vendor toolchain and firmware support and only works on a subset of devices
+(e.g. Pixel-class phones); this project deliberately doesn't take that path
+so it runs on any Android 8.0+ (API 26+) device.
+
+## What the filter estimates
+
+3D position and velocity (dead reckoning), in a local East-North-Up (ENU)
+frame, meters and m/s:
+
+- **Prediction**: accelerometer readings, rotated from the phone's body
+  frame into the world frame by a gyro+accel+mag attitude estimate and
+  gravity-compensated, drive a 6-state constant-acceleration Kalman filter
+  (`kalman_filter.cpp`) at IMU rate (up to the device's max sensor rate).
+- **Correction**: GPS fixes (position, and speed+bearing when available)
+  pull the estimate back toward ground truth at whatever rate the GPS
+  provider delivers (typically ~1 Hz). The *first* GPS fix anchors the local
+  ENU origin for that tracking session and seeds the filter's initial state.
+
+Attitude (`attitude_estimator.cpp`) is a direction-cosine-matrix
+complementary filter: the gyroscope is integrated for fast response,
+continuously nudged back toward the absolute orientation implied by gravity
+(roll/pitch) and the magnetic field (yaw), so it doesn't drift like pure
+gyro integration would.
+
+**Known limitations**, worth knowing before relying on this for anything
+serious: the lat/lon-to-local-meters conversion (`geo_utils.cpp`) uses a
+flat-earth approximation good for the few-kilometer spans typical of a
+walk/run, not long-range navigation; the magnetometer is used uncalibrated
+(no hard/soft-iron correction), so yaw -- and therefore the *direction* of
+IMU-driven drift between GPS fixes -- can be off in magnetically noisy
+environments; and indoors/without GPS the filter has no absolute reference
+at all and will drift like any pure INS.
+
+## Using it from another app
+
+`DeadReckoningService` is exported and pushes live updates to any bound
+client over AIDL -- this app's own `MainActivity` included, which
+deliberately consumes the service the same way an external app would rather
+than taking an in-process shortcut.
+
+1. Declare the permission and (on Android 11+) visibility in your app's manifest:
+
+   ```xml
+   <uses-permission android:name="com.androidfilter.app.permission.BIND_POSITION_SERVICE" />
+   <queries>
+       <package android:name="com.androidfilter.app" />
+   </queries>
+   ```
+
+2. Copy the three files under `app/src/main/aidl/com/androidfilter/app/`
+   (`IDeadReckoningService.aidl`, `IPositionUpdateListener.aidl`,
+   `PositionUpdate.aidl`) into the same package path in your own app, and
+   enable `buildFeatures { aidl = true }`.
+
+3. Bind and register a listener:
+
+   ```kotlin
+   val intent = Intent("com.androidfilter.app.action.BIND_DEAD_RECKONING")
+       .setPackage("com.androidfilter.app")
+   bindService(intent, object : ServiceConnection {
+       override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+           val service = IDeadReckoningService.Stub.asInterface(binder)
+           service.registerListener(object : IPositionUpdateListener.Stub() {
+               override fun onPositionUpdate(update: PositionUpdate) {
+                   // update.eastMeters / northMeters / upMeters / velocity*Mps
+                   // arrive at ~13 Hz (DeadReckoningService.PUSH_INTERVAL_MS),
+                   // smooth enough for a walking/running pace or route display.
+               }
+           })
+       }
+       override fun onServiceDisconnected(name: ComponentName?) {}
+   }, Context.BIND_AUTO_CREATE)
+   ```
+
+   Or call `service.getLastPosition()` for a one-off pull instead of
+   registering a listener.
+
+`PositionUpdate.eastMeters`/`northMeters`/`upMeters` are relative to an
+arbitrary per-session origin (wherever the tracked device's first GPS fix
+landed) -- use `originLatitudeDeg`/`originLongitudeDeg`/`originAltitudeMeters`
+(also on `PositionUpdate`) if you need to convert back to absolute
+coordinates.
+
+`BIND_POSITION_SERVICE` is `protectionLevel="normal"`, so any app can declare
+it and be granted it automatically at install time -- there's no runtime
+permission prompt gating who can bind.
+
+## Building
+
+Requires Android Studio (or the Android SDK + NDK + CMake command-line
+tools) -- this repo was built and its native math tested in a sandbox with
+no Android SDK available, so the Gradle/CMake/NDK build itself has not been
+run end-to-end. What *has* been verified:
+
+- `app/src/main/cpp/{kalman_filter,attitude_estimator,geo_utils}.{h,cpp}`
+  (the Android-independent math core) compile cleanly and pass the tests in
+  `app/src/main/cpp/tests/` with a plain desktop C++17 compiler.
+- `sensor_engine.cpp`, `jni_bridge.cpp`, and `realtime_thread.cpp` (the
+  NDK/JNI-dependent glue) were syntax-checked against stub headers matching
+  the real NDK API signatures, since no NDK was available to compile against
+  directly.
+
+To build for real:
+
+```sh
+git clone <this repo>
+cd androidfilter
+./gradlew assembleDebug   # or open in Android Studio and hit Run
+```
+
+`gradlew` will download Gradle 8.7 and (via the Android Gradle Plugin) the
+NDK/CMake toolchain on first run, so it needs network access and the Android
+SDK's license accepted (Android Studio handles both automatically).
+
+To re-check the native filter math in isolation after changing it, without a
+full Android build:
+
+```sh
+cd app/src/main/cpp
+g++ -std=c++17 -O2 -Wall -Wextra \
+  tests/kalman_core_test.cpp kalman_filter.cpp attitude_estimator.cpp geo_utils.cpp \
+  -o /tmp/kalman_core_test
+/tmp/kalman_core_test
+```
+
+## Project layout
+
+```
+app/src/main/cpp/
+  linear_algebra.h        small Vector3/Matrix3/Vector6/Matrix6 math, header-only
+  kalman_filter.{h,cpp}   6-state constant-acceleration position/velocity filter
+  attitude_estimator.{h,cpp}  gyro+accel+mag complementary filter (DCM-based)
+  geo_utils.{h,cpp}       lat/lon <-> local ENU meters
+  realtime_thread.{h,cpp} best-effort thread priority elevation
+  sensor_engine.{h,cpp}   NDK sensor read loop, owns the filter + attitude estimator
+  jni_bridge.cpp          JNI entry points called from NativeEngine.kt
+  tests/                  standalone (non-Android) sanity tests for the math core
+
+app/src/main/java/com/androidfilter/app/
+  NativeEngine.kt             JNI facade
+  LocationBridge.kt           wraps LocationManager, feeds GPS fixes to native code
+  DeadReckoningService.kt     foreground service; owns the native engine; AIDL server
+  MainActivity.kt             demo UI; binds to the service like any external client would
+  PositionUpdate.kt           Parcelable filter snapshot, shared across the AIDL boundary
+
+app/src/main/aidl/com/androidfilter/app/
+  IDeadReckoningService.aidl, IPositionUpdateListener.aidl, PositionUpdate.aidl
+```

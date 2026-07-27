@@ -1,0 +1,38 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(androidfilter)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Core filter math (Kalman filter, attitude estimator, geo utilities) has no
+# Android/JNI dependency, so it can also be compiled and unit-tested
+# standalone on a desktop toolchain -- see cpp/tests/README.md.
+add_library(filter_core STATIC
+    linear_algebra.h
+    kalman_filter.h
+    kalman_filter.cpp
+    attitude_estimator.h
+    attitude_estimator.cpp
+    geo_utils.h
+    geo_utils.cpp
+)
+target_include_directories(filter_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(filter_core PRIVATE -O3 -Wall -Wextra)
+
+add_library(androidfilter SHARED
+    jni_bridge.cpp
+    sensor_engine.h
+    sensor_engine.cpp
+    realtime_thread.h
+    realtime_thread.cpp
+)
+target_compile_options(androidfilter PRIVATE -O3 -Wall -Wextra)
+
+find_library(log-lib log)
+find_library(android-lib android)
+
+target_link_libraries(androidfilter
+    filter_core
+    ${log-lib}
+    ${android-lib}
+)

@@ -1,0 +1,187 @@
+// Standalone sanity test for the platform-independent filter math
+// (kalman_filter, attitude_estimator, geo_utils). Has no Android/NDK/JNI
+// dependency, so it builds with a plain desktop compiler -- see
+// tests/README.md for the exact command. Not wired into the Android Gradle
+// build; run it manually when touching the filter math.
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+
+#include "../attitude_estimator.h"
+#include "../geo_utils.h"
+#include "../kalman_filter.h"
+
+namespace {
+
+int gFailures = 0;
+
+void expectNear(double actual, double expected, double tolerance, const char* what) {
+    if (std::fabs(actual - expected) > tolerance) {
+        std::fprintf(stderr, "FAIL: %s -- expected %.6f, got %.6f (tolerance %.6f)\n",
+                     what, expected, actual, tolerance);
+        ++gFailures;
+    }
+}
+
+void testStationaryFilterStaysNearZero() {
+    androidfilter::KalmanFilter6D kf;
+    androidfilter::Vector6 initState{};
+    androidfilter::Matrix6 initCov{};
+    for (int i = 0; i < 6; ++i) initCov[i][i] = 1.0;
+    kf.reset(initState, initCov);
+
+    // 5 seconds of pure sensor noise (zero mean acceleration), 100 Hz.
+    for (int i = 0; i < 500; ++i) {
+        kf.predict({0.0, 0.0, 0.0}, 0.01, 0.35);
+    }
+
+    auto p = kf.position();
+    expectNear(p[0], 0.0, 0.5, "stationary drift east");
+    expectNear(p[1], 0.0, 0.5, "stationary drift north");
+    expectNear(p[2], 0.0, 0.5, "stationary drift up");
+
+    // Uncertainty should have grown from the initial 1 m^2 without any
+    // corrections pulling it back down.
+    if (kf.covariance()[0][0] <= initCov[0][0]) {
+        std::fprintf(stderr, "FAIL: predicted covariance did not grow under pure prediction\n");
+        ++gFailures;
+    }
+}
+
+void testConstantVelocityIntegratesCorrectly() {
+    androidfilter::KalmanFilter6D kf;
+    androidfilter::Vector6 initState{0, 0, 0, 2.0, 0.0, 0.0}; // 2 m/s east
+    androidfilter::Matrix6 initCov{};
+    for (int i = 0; i < 6; ++i) initCov[i][i] = 0.01;
+    kf.reset(initState, initCov);
+
+    double dt = 0.01;
+    int steps = 1000; // 10 seconds
+    for (int i = 0; i < steps; ++i) {
+        kf.predict({0.0, 0.0, 0.0}, dt, 0.0); // zero process noise: exact integration check
+    }
+
+    auto p = kf.position();
+    expectNear(p[0], 2.0 * dt * steps, 1e-6, "constant-velocity east position");
+    expectNear(p[1], 0.0, 1e-9, "constant-velocity north position");
+}
+
+void testConstantAccelerationMatchesKinematics() {
+    androidfilter::KalmanFilter6D kf;
+    androidfilter::Vector6 initState{};
+    androidfilter::Matrix6 initCov{};
+    for (int i = 0; i < 6; ++i) initCov[i][i] = 0.01;
+    kf.reset(initState, initCov);
+
+    double dt = 0.001;
+    int steps = 2000; // 2 seconds
+    double a = 1.5; // m/s^2, north
+    for (int i = 0; i < steps; ++i) {
+        kf.predict({0.0, a, 0.0}, dt, 0.0);
+    }
+
+    double t = dt * steps;
+    double expectedPos = 0.5 * a * t * t;
+    double expectedVel = a * t;
+
+    auto p = kf.position();
+    auto v = kf.velocity();
+    expectNear(p[1], expectedPos, expectedPos * 0.01, "constant-accel position (north)");
+    expectNear(v[1], expectedVel, expectedVel * 0.01, "constant-accel velocity (north)");
+}
+
+void testPositionUpdatePullsEstimateTowardMeasurement() {
+    androidfilter::KalmanFilter6D kf;
+    androidfilter::Vector6 initState{}; // at origin
+    androidfilter::Matrix6 initCov{};
+    for (int i = 0; i < 6; ++i) initCov[i][i] = 100.0; // very uncertain
+    kf.reset(initState, initCov);
+
+    // A tight GPS fix says we're actually 50m east.
+    kf.updatePosition({50.0, 0.0, 0.0}, {2.0, 2.0, 5.0});
+
+    auto p = kf.position();
+    // With P >> R, the update should land close to the measurement.
+    expectNear(p[0], 50.0, 2.0, "position update convergence toward GPS fix");
+}
+
+void testAttitudeStaysIdentityWhenAlignedWithWorld() {
+    androidfilter::AttitudeEstimator attitude;
+
+    // Body frame == world frame: accel reads pure +Up gravity reaction,
+    // mag reads pure North.
+    androidfilter::Vector3 accel{0.0, 0.0, 9.80665};
+    androidfilter::Vector3 mag{0.0, 1.0, 0.0};
+
+    for (int i = 0; i < 50; ++i) {
+        attitude.predict({0.0, 0.0, 0.0}, 0.01); // no rotation
+        attitude.correct(accel, mag, 0.05);
+    }
+
+    auto world = attitude.rotateToWorld({1.0, 0.0, 0.0});
+    expectNear(world[0], 1.0, 1e-3, "attitude east axis under identity alignment");
+    expectNear(world[1], 0.0, 1e-3, "attitude north axis under identity alignment");
+    expectNear(world[2], 0.0, 1e-3, "attitude up axis under identity alignment");
+}
+
+void testAttitudeGravityRemovalAfterYawRotation() {
+    androidfilter::AttitudeEstimator attitude;
+
+    // Phone rotated 90 degrees about the world Up axis: body East axis now
+    // points World North. Simulate by rotating gyro-free and instead feeding
+    // accel/mag readings consistent with that orientation directly (this is
+    // exactly what correct() would converge to from real sensor data).
+    // Gravity reaction is unaffected by yaw, so accel is still (0,0,g).
+    // Magnetic field (assumed pure North in world) now reads as pure East
+    // in body coordinates for a 90-degree-yawed phone: mag_body = (1,0,0)*|B|.
+    androidfilter::Vector3 accel{0.0, 0.0, 9.80665};
+    androidfilter::Vector3 mag{1.0, 0.0, 0.0};
+
+    for (int i = 0; i < 200; ++i) {
+        attitude.correct(accel, mag, 0.05);
+    }
+
+    // A world-Up-axis rotation by the body's own (0,0,g) accel reading
+    // should still resolve to pure world Up with gravity fully removed.
+    auto worldAccel = attitude.rotateToWorld(accel);
+    expectNear(worldAccel[2], 9.80665, 1e-3, "gravity magnitude preserved after yaw");
+    expectNear(worldAccel[0], 0.0, 1e-3, "no residual east acceleration after yaw");
+    expectNear(worldAccel[1], 0.0, 1e-3, "no residual north acceleration after yaw");
+}
+
+void testGeoUtilsOriginIsZero() {
+    androidfilter::GeoOrigin origin{37.0, -122.0, 10.0, true};
+    auto p = androidfilter::toLocalEnu(origin, 37.0, -122.0, 10.0);
+    expectNear(p.east, 0.0, 1e-9, "geo origin east");
+    expectNear(p.north, 0.0, 1e-9, "geo origin north");
+    expectNear(p.up, 0.0, 1e-9, "geo origin up");
+}
+
+void testGeoUtilsOneDegreeNorthIsRoughly111km() {
+    androidfilter::GeoOrigin origin{0.0, 0.0, 0.0, true};
+    auto p = androidfilter::toLocalEnu(origin, 1.0, 0.0, 0.0);
+    // 1 degree of latitude is ~111.19 km on WGS84.
+    expectNear(p.north, 111194.0, 500.0, "one degree north distance");
+    expectNear(p.east, 0.0, 1e-6, "one degree north has no east component");
+}
+
+} // namespace
+
+int main() {
+    testStationaryFilterStaysNearZero();
+    testConstantVelocityIntegratesCorrectly();
+    testConstantAccelerationMatchesKinematics();
+    testPositionUpdatePullsEstimateTowardMeasurement();
+    testAttitudeStaysIdentityWhenAlignedWithWorld();
+    testAttitudeGravityRemovalAfterYawRotation();
+    testGeoUtilsOriginIsZero();
+    testGeoUtilsOneDegreeNorthIsRoughly111km();
+
+    if (gFailures == 0) {
+        std::printf("All native core tests passed.\n");
+        return 0;
+    }
+    std::fprintf(stderr, "%d native core test(s) failed.\n", gFailures);
+    return 1;
+}

@@ -1,0 +1,87 @@
+#include <jni.h>
+
+#include <android/log.h>
+
+#include <memory>
+#include <mutex>
+#include <string>
+
+#include "sensor_engine.h"
+
+#define LOG_TAG "AndroidFilter"
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+namespace {
+
+// Single shared engine instance: this app runs one dead-reckoning session
+// per process, owned by DeadReckoningService. A real multi-session app would
+// thread an opaque handle back to Kotlin instead of relying on a
+// process-wide global.
+std::mutex gEngineMutex;
+std::unique_ptr<androidfilter::SensorEngine> gEngine;
+
+} // namespace
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_androidfilter_app_NativeEngine_nativeStart(JNIEnv* env, jobject /*thiz*/, jstring packageName) {
+    const char* pkgChars = env->GetStringUTFChars(packageName, nullptr);
+    std::string pkg(pkgChars ? pkgChars : "");
+    env->ReleaseStringUTFChars(packageName, pkgChars);
+
+    std::lock_guard<std::mutex> lock(gEngineMutex);
+    if (!gEngine) {
+        gEngine = std::make_unique<androidfilter::SensorEngine>();
+    }
+    bool started = gEngine->start(pkg);
+    if (!started) {
+        LOGE("SensorEngine failed to start");
+    }
+    return started ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_androidfilter_app_NativeEngine_nativeStop(JNIEnv* /*env*/, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(gEngineMutex);
+    if (gEngine) {
+        gEngine->stop();
+        gEngine.reset();
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_androidfilter_app_NativeEngine_nativeOnGpsFix(
+    JNIEnv* /*env*/, jobject /*thiz*/,
+    jdouble latitudeDeg, jdouble longitudeDeg, jdouble altitudeMeters,
+    jfloat horizontalAccuracyMeters,
+    jboolean hasSpeed, jfloat speedMetersPerSecond,
+    jboolean hasBearing, jfloat bearingDeg,
+    jfloat speedAccuracyMetersPerSecond) {
+    std::lock_guard<std::mutex> lock(gEngineMutex);
+    if (!gEngine) return;
+    gEngine->onGpsFix(latitudeDeg, longitudeDeg, altitudeMeters, horizontalAccuracyMeters,
+                       hasSpeed == JNI_TRUE, speedMetersPerSecond,
+                       hasBearing == JNI_TRUE, bearingDeg, speedAccuracyMetersPerSecond);
+}
+
+// Returns [valid, px, py, pz, vx, vy, vz, positionUncertaintyMeters,
+//          originValid, originLat, originLon, originAlt] (0/1 for booleans).
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_com_androidfilter_app_NativeEngine_nativeGetState(JNIEnv* env, jobject /*thiz*/) {
+    androidfilter::EngineSnapshot snap;
+    {
+        std::lock_guard<std::mutex> lock(gEngineMutex);
+        if (gEngine) snap = gEngine->snapshot();
+    }
+
+    jdoubleArray result = env->NewDoubleArray(12);
+    double values[12] = {
+        snap.valid ? 1.0 : 0.0,
+        snap.position[0], snap.position[1], snap.position[2],
+        snap.velocity[0], snap.velocity[1], snap.velocity[2],
+        snap.positionUncertaintyMeters,
+        snap.originValid ? 1.0 : 0.0,
+        snap.originLatitudeDeg, snap.originLongitudeDeg, snap.originAltitudeMeters
+    };
+    env->SetDoubleArrayRegion(result, 0, 12, values);
+    return result;
+}
