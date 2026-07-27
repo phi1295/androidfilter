@@ -22,17 +22,24 @@ std::unique_ptr<androidfilter::SensorEngine> gEngine;
 
 } // namespace
 
+// attitudeSource: 0 = kComplementaryFilter, 1 = kPlatformRotationVector.
+// Any other value falls back to kComplementaryFilter -- see NativeEngine.AttitudeSource.
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_androidfilter_app_NativeEngine_nativeStart(JNIEnv* env, jobject /*thiz*/, jstring packageName) {
+Java_com_androidfilter_app_NativeEngine_nativeStart(
+    JNIEnv* env, jobject /*thiz*/, jstring packageName, jint attitudeSource) {
     const char* pkgChars = env->GetStringUTFChars(packageName, nullptr);
     std::string pkg(pkgChars ? pkgChars : "");
     env->ReleaseStringUTFChars(packageName, pkgChars);
+
+    androidfilter::AttitudeSource source = attitudeSource == 1
+        ? androidfilter::AttitudeSource::kPlatformRotationVector
+        : androidfilter::AttitudeSource::kComplementaryFilter;
 
     std::lock_guard<std::mutex> lock(gEngineMutex);
     if (!gEngine) {
         gEngine = std::make_unique<androidfilter::SensorEngine>();
     }
-    bool started = gEngine->start(pkg);
+    bool started = gEngine->start(pkg, source);
     if (!started) {
         LOGE("SensorEngine failed to start");
     }

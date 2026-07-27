@@ -89,11 +89,11 @@ SensorEngine::~SensorEngine() {
     stop();
 }
 
-bool SensorEngine::start(const std::string& packageName) {
+bool SensorEngine::start(const std::string& packageName, AttitudeSource attitudeSource) {
     if (running_.exchange(true)) return true; // already running
 
     stopRequested_ = false;
-    thread_ = std::thread([this, packageName] { threadMain(packageName); });
+    thread_ = std::thread([this, packageName, attitudeSource] { threadMain(packageName, attitudeSource); });
     return true;
 }
 
@@ -174,7 +174,7 @@ EngineSnapshot SensorEngine::snapshot() const {
     return snap;
 }
 
-void SensorEngine::threadMain(std::string packageName) {
+void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSource) {
     elevateCurrentThreadPriority();
 
     ASensorManager* manager = ASensorManager_getInstanceForPackage(packageName.c_str());
@@ -185,8 +185,34 @@ void SensorEngine::threadMain(std::string packageName) {
     }
 
     const ASensor* accel = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_ACCELEROMETER);
-    const ASensor* gyro = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_GYROSCOPE);
-    const ASensor* mag = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_MAGNETIC_FIELD);
+    if (!accel) {
+        LOGW("Missing accelerometer; dead reckoning requires it regardless of attitude source");
+        running_ = false;
+        return;
+    }
+
+    const ASensor* gyro = nullptr;
+    const ASensor* mag = nullptr;
+    const ASensor* rotationVector = nullptr;
+
+    if (attitudeSource == AttitudeSource::kPlatformRotationVector) {
+        rotationVector = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_ROTATION_VECTOR);
+        if (!rotationVector) {
+            LOGW("Platform rotation vector requested but unavailable on this device; "
+                 "falling back to the complementary filter");
+            attitudeSource = AttitudeSource::kComplementaryFilter;
+        }
+    }
+    if (attitudeSource == AttitudeSource::kComplementaryFilter) {
+        gyro = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_GYROSCOPE);
+        mag = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_MAGNETIC_FIELD);
+        if (!gyro) {
+            LOGW("Missing gyroscope; the complementary-filter attitude source requires it");
+            running_ = false;
+            return;
+        }
+    }
+
     // Optional: used only to corroborate stationary detection for the ZUPT
     // below (suppress it if a step landed a moment ago even if variance
     // briefly dipped mid-stride). Not every device exposes this sensor.
@@ -196,12 +222,6 @@ void SensorEngine::threadMain(std::string packageName) {
     // the recalibration logic in onGpsFix.
     const ASensor* pressure = ASensorManager_getDefaultSensor(manager, ASENSOR_TYPE_PRESSURE);
 
-    if (!accel || !gyro) {
-        LOGW("Missing accelerometer or gyroscope; dead reckoning requires both");
-        running_ = false;
-        return;
-    }
-
     ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
     ASensorEventQueue* queue = ASensorManager_createEventQueue(
         manager, looper, kSensorQueueIdent, nullptr, nullptr);
@@ -210,11 +230,17 @@ void SensorEngine::threadMain(std::string packageName) {
     // in the manifest is what allows going past the default 200Hz cap on API 31+.
     ASensorEventQueue_enableSensor(queue, accel);
     ASensorEventQueue_setEventRate(queue, accel, sampleIntervalUs(accel));
-    ASensorEventQueue_enableSensor(queue, gyro);
-    ASensorEventQueue_setEventRate(queue, gyro, sampleIntervalUs(gyro));
+    if (gyro) {
+        ASensorEventQueue_enableSensor(queue, gyro);
+        ASensorEventQueue_setEventRate(queue, gyro, sampleIntervalUs(gyro));
+    }
     if (mag) {
         ASensorEventQueue_enableSensor(queue, mag);
         ASensorEventQueue_setEventRate(queue, mag, sampleIntervalUs(mag));
+    }
+    if (rotationVector) {
+        ASensorEventQueue_enableSensor(queue, rotationVector);
+        ASensorEventQueue_setEventRate(queue, rotationVector, sampleIntervalUs(rotationVector));
     }
     if (stepDetector) {
         ASensorEventQueue_enableSensor(queue, stepDetector);
@@ -226,9 +252,10 @@ void SensorEngine::threadMain(std::string packageName) {
     }
 
     // The interval we actually requested for each sensor, used only as the
-    // baseline for dropped-event gap detection above.
+    // baseline for dropped-event gap detection above. Zero (disabled) when
+    // the sensor isn't in use for the active attitude source.
     double accelNominalIntervalSeconds = sampleIntervalUs(accel) / 1e6;
-    double gyroNominalIntervalSeconds = sampleIntervalUs(gyro) / 1e6;
+    double gyroNominalIntervalSeconds = gyro ? sampleIntervalUs(gyro) / 1e6 : 0.0;
 
     Vector3 latestMag{1.0, 0.0, 0.0};
     bool haveMag = false;
@@ -269,6 +296,15 @@ void SensorEngine::threadMain(std::string packageName) {
                 case ASENSOR_TYPE_MAGNETIC_FIELD: {
                     latestMag = {event.vector.x, event.vector.y, event.vector.z};
                     haveMag = true;
+                    break;
+                }
+                case ASENSOR_TYPE_ROTATION_VECTOR: {
+                    // data[0..3] = x, y, z, w; only delivered when
+                    // attitudeSource == kPlatformRotationVector (that's the
+                    // only mode that enables this sensor), so no separate
+                    // guard is needed here.
+                    Quaternion q{event.data[0], event.data[1], event.data[2], event.data[3]};
+                    attitude_.setRotationDirectly(toRotationMatrix(q));
                     break;
                 }
                 case ASENSOR_TYPE_STEP_DETECTOR: {

@@ -25,6 +25,13 @@ public:
     // slower convergence toward the absolute reference.
     void correct(const Vector3& accelBody, const Vector3& magBody, double gain);
 
+    // Overwrites the tracked orientation directly, e.g. from a pre-fused
+    // platform attitude source (Android's TYPE_ROTATION_VECTOR) instead of
+    // this class's own predict()/correct() complementary filter. Callers
+    // should pick one path or the other consistently per session -- mixing
+    // both per sample isn't meaningful.
+    void setRotationDirectly(const Matrix3& rotationBodyToWorld);
+
     // Rotates a body-frame vector into the world (ENU) frame.
     Vector3 rotateToWorld(const Vector3& bodyVector) const;
 

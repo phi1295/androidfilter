@@ -11,8 +11,26 @@ object NativeEngine {
         System.loadLibrary("androidfilter")
     }
 
-    /** Starts the native sensor thread. Returns false if required sensors are missing. */
-    external fun nativeStart(packageName: String): Boolean
+    /**
+     * Where the world-frame attitude estimate comes from -- see
+     * androidfilter::AttitudeSource in sensor_engine.h for the full
+     * tradeoff. [nativeValue] must stay in sync with the `attitudeSource`
+     * values Java_..._nativeStart understands in jni_bridge.cpp.
+     */
+    enum class AttitudeSource(val nativeValue: Int) {
+        /** This app's own gyro+accel+mag DCM complementary filter (attitude_estimator.cpp). */
+        COMPLEMENTARY_FILTER(0),
+        /** Android's own sensor fusion, via ASENSOR_TYPE_ROTATION_VECTOR. */
+        PLATFORM_ROTATION_VECTOR(1),
+    }
+
+    /**
+     * Starts the native sensor thread. Returns false if required sensors are
+     * missing (the accelerometer always; the gyroscope only if
+     * [attitudeSource] is [AttitudeSource.COMPLEMENTARY_FILTER] and the
+     * device also lacks a rotation vector sensor to fall back to).
+     */
+    external fun nativeStart(packageName: String, attitudeSource: Int): Boolean
 
     /** Stops and joins the native sensor thread. */
     external fun nativeStop()

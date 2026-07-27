@@ -42,6 +42,13 @@ void AttitudeEstimator::correct(const Vector3& accelBody, const Vector3& magBody
     r_ = orthonormalizeRows(blended);
 }
 
+void AttitudeEstimator::setRotationDirectly(const Matrix3& rotationBodyToWorld) {
+    // Defensive re-orthonormalization: a platform-supplied rotation matrix
+    // (converted from a quaternion that's only approximately unit length)
+    // may not be perfectly orthonormal.
+    r_ = orthonormalizeRows(rotationBodyToWorld);
+}
+
 Vector3 AttitudeEstimator::rotateToWorld(const Vector3& bodyVector) const {
     return multiply(r_, bodyVector);
 }

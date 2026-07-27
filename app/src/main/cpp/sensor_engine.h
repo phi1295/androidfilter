@@ -12,6 +12,23 @@
 
 namespace androidfilter {
 
+// Where the world-frame attitude estimate (used to rotate body-frame
+// accelerometer readings into the world frame) comes from.
+enum class AttitudeSource {
+    // AttitudeEstimator's own DCM complementary filter, fed raw
+    // gyroscope + accelerometer + magnetometer. Fully transparent and
+    // independently unit-tested, but the magnetometer is used uncalibrated
+    // (no hard/soft-iron correction) -- see attitude_estimator.cpp.
+    kComplementaryFilter,
+    // Android's own sensor fusion, consumed directly via
+    // ASENSOR_TYPE_ROTATION_VECTOR. Typically more accurate (proper
+    // magnetometer calibration, gyro bias estimation, often tuned
+    // per-device by the OEM) at the cost of being a black box. Falls back
+    // to kComplementaryFilter automatically if the device has no rotation
+    // vector sensor -- see threadMain.
+    kPlatformRotationVector,
+};
+
 struct EngineSnapshot {
     Vector3 position{};
     Vector3 velocity{};
@@ -41,6 +58,9 @@ struct EngineSnapshot {
 // pressure from boxed sensor events), which is the point of doing this in
 // native code at all.
 //
+// The world-frame attitude estimate can come from either of two sources,
+// chosen via `start`'s `attitudeSource` argument -- see AttitudeSource.
+//
 // GPS fixes arrive from Java (Android has no NDK location API) on whatever
 // thread the location callback runs on, and are applied directly under
 // `mutex_`, which also guards the state the sensor thread reads/writes each
@@ -58,9 +78,11 @@ public:
     ~SensorEngine();
 
     // Starts the sensor thread. `packageName` is required by
-    // ASensorManager_getInstanceForPackage. Returns false if no
-    // accelerometer/gyroscope is available on this device.
-    bool start(const std::string& packageName);
+    // ASensorManager_getInstanceForPackage. Returns false if the
+    // accelerometer, or (when `attitudeSource` is kComplementaryFilter and
+    // no rotation vector sensor exists to fall back from) the gyroscope,
+    // is unavailable on this device.
+    bool start(const std::string& packageName, AttitudeSource attitudeSource = AttitudeSource::kComplementaryFilter);
     void stop();
 
     // Thread-safe: called from Java's location callback thread. The first
@@ -77,7 +99,7 @@ public:
     EngineSnapshot snapshot() const;
 
 private:
-    void threadMain(std::string packageName);
+    void threadMain(std::string packageName, AttitudeSource attitudeSource);
 
     std::thread thread_;
     std::atomic<bool> running_{false};

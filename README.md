@@ -72,11 +72,49 @@ frame, meters and m/s:
   barometer (common on budget phones) fall back to GPS/IMU-only altitude, as
   before; `PositionUpdate.baroActive` tells a consumer which is in effect.
 
-Attitude (`attitude_estimator.cpp`) is a direction-cosine-matrix
+Attitude (`attitude_estimator.cpp`) is, by default, a direction-cosine-matrix
 complementary filter: the gyroscope is integrated for fast response,
 continuously nudged back toward the absolute orientation implied by gravity
 (roll/pitch) and the magnetic field (yaw), so it doesn't drift like pure
 gyro integration would.
+
+### Attitude source: this app's filter, or the phone's own AHRS
+
+Android's sensor stack already computes an AHRS-quality attitude estimate --
+`TYPE_ROTATION_VECTOR` -- with proper magnetometer calibration and gyro bias
+estimation, usually tuned per-device by the OEM. `SensorEngine` can use
+either that or its own hand-rolled complementary filter, chosen per session
+via `SensorEngine::start`'s `attitudeSource` argument:
+
+- `AttitudeSource::kComplementaryFilter` (default): this repo's own DCM
+  filter, described above. Fully transparent and independently unit-tested,
+  but the magnetometer is used **uncalibrated** (no hard/soft-iron
+  correction) -- see "Known limitations" below.
+- `AttitudeSource::kPlatformRotationVector`: consumes
+  `ASENSOR_TYPE_ROTATION_VECTOR` directly (still via the NDK, so this stays
+  off the Java/Dalvik path same as everything else here). Generally more
+  accurate since it gets proper calibration, at the cost of being a
+  per-OEM black box. Falls back to the complementary filter automatically,
+  with a log warning, if a device has no rotation vector sensor.
+
+From Kotlin, this is `NativeEngine.AttitudeSource.COMPLEMENTARY_FILTER` or
+`.PLATFORM_ROTATION_VECTOR`. Two ways to select it:
+
+```kotlin
+// Per-session, via the service start Intent:
+val intent = Intent(context, DeadReckoningService::class.java)
+    .putExtra(DeadReckoningService.EXTRA_ATTITUDE_SOURCE, NativeEngine.AttitudeSource.PLATFORM_ROTATION_VECTOR.nativeValue)
+ContextCompat.startForegroundService(context, intent)
+```
+
+```kotlin
+// Or change the app-wide default in DeadReckoningService.kt:
+private val DEFAULT_ATTITUDE_SOURCE = NativeEngine.AttitudeSource.PLATFORM_ROTATION_VECTOR
+```
+
+Only takes effect the next time the service starts from stopped; a session
+already running keeps whatever source it started with. There's no UI toggle
+for this yet -- it's a code-level choice only.
 
 ### Starting without a live GPS fix
 
@@ -111,12 +149,14 @@ itself into a performance problem.
 **Known limitations**, worth knowing before relying on this for anything
 serious: the lat/lon-to-local-meters conversion (`geo_utils.cpp`) uses a
 flat-earth approximation good for the few-kilometer spans typical of a
-walk/run, not long-range navigation; the magnetometer is used uncalibrated
-(no hard/soft-iron correction), so yaw -- and therefore the *direction* of
-IMU-driven drift between GPS fixes -- can be off in magnetically noisy
-environments; and indoors/without GPS beyond what ZUPT catches while
-stationary, the filter has no absolute reference and will drift like any
-pure INS while actually moving.
+walk/run, not long-range navigation; with the default `kComplementaryFilter`
+attitude source, the magnetometer is used uncalibrated (no hard/soft-iron
+correction), so yaw -- and therefore the *direction* of IMU-driven drift
+between GPS fixes -- can be off in magnetically noisy environments (this is
+specifically what `kPlatformRotationVector` avoids, see above); and
+indoors/without GPS beyond what ZUPT catches while stationary, the filter
+has no absolute reference and will drift like any pure INS while actually
+moving.
 
 ## Using it from another app
 

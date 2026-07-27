@@ -178,6 +178,39 @@ void testAttitudeGravityRemovalAfterYawRotation() {
     expectNear(worldAccel[1], 0.0, 1e-3, "no residual north acceleration after yaw");
 }
 
+void testQuaternionToRotationMatrixMatchesClosedFormZRotation() {
+    // Independently verifies toRotationMatrix() against the textbook
+    // rotation-about-Z matrix, for several angles, rather than trusting the
+    // quaternion algebra alone.
+    for (double angleDeg : {0.0, 30.0, 90.0, 180.0}) {
+        double angleRad = angleDeg * M_PI / 180.0;
+        double half = angleRad / 2.0;
+        androidfilter::Quaternion q{0.0, 0.0, std::sin(half), std::cos(half)};
+        androidfilter::Matrix3 r = androidfilter::toRotationMatrix(q);
+
+        double c = std::cos(angleRad);
+        double s = std::sin(angleRad);
+        expectNear(r[0][0], c, 1e-9, "quat->matrix Z rotation [0][0]");
+        expectNear(r[0][1], -s, 1e-9, "quat->matrix Z rotation [0][1]");
+        expectNear(r[1][0], s, 1e-9, "quat->matrix Z rotation [1][0]");
+        expectNear(r[1][1], c, 1e-9, "quat->matrix Z rotation [1][1]");
+        expectNear(r[2][2], 1.0, 1e-9, "quat->matrix Z rotation [2][2]");
+    }
+}
+
+void testAttitudeSetRotationDirectlyIsUsedByRotateToWorld() {
+    androidfilter::AttitudeEstimator attitude;
+    // A 90-degree rotation about Z, built the same way SensorEngine would
+    // from a platform TYPE_ROTATION_VECTOR event.
+    androidfilter::Quaternion q{0.0, 0.0, std::sin(M_PI / 4.0), std::cos(M_PI / 4.0)};
+    attitude.setRotationDirectly(androidfilter::toRotationMatrix(q));
+
+    auto world = attitude.rotateToWorld({1.0, 0.0, 0.0});
+    expectNear(world[0], 0.0, 1e-9, "setRotationDirectly east component");
+    expectNear(world[1], 1.0, 1e-9, "setRotationDirectly north component");
+    expectNear(world[2], 0.0, 1e-9, "setRotationDirectly up component");
+}
+
 void testGeoUtilsOriginIsZero() {
     androidfilter::GeoOrigin origin{37.0, -122.0, 10.0, true};
     auto p = androidfilter::toLocalEnu(origin, 37.0, -122.0, 10.0);
@@ -238,6 +271,8 @@ int main() {
     testPositionUpdatePullsEstimateTowardMeasurement();
     testAttitudeStaysIdentityWhenAlignedWithWorld();
     testAttitudeGravityRemovalAfterYawRotation();
+    testQuaternionToRotationMatrixMatchesClosedFormZRotation();
+    testAttitudeSetRotationDirectlyIsUsedByRotateToWorld();
     testGeoUtilsOriginIsZero();
     testGeoUtilsOneDegreeNorthIsRoughly111km();
     testPressureAltitudeIsZeroAtStandardSeaLevel();

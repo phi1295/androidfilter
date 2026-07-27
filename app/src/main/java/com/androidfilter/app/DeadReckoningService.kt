@@ -67,7 +67,8 @@ class DeadReckoningService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundInternal()
         if (!running) {
-            val started = NativeEngine.nativeStart(packageName)
+            val attitudeSource = resolveAttitudeSource(intent)
+            val started = NativeEngine.nativeStart(packageName, attitudeSource.nativeValue)
             if (started) {
                 locationBridge.start()
                 running = true
@@ -90,6 +91,21 @@ class DeadReckoningService : Service() {
             running = false
         }
         super.onDestroy()
+    }
+
+    /**
+     * Picks the attitude source for this session: an explicit
+     * [EXTRA_ATTITUDE_SOURCE] intent extra if the caller supplied one,
+     * otherwise [DEFAULT_ATTITUDE_SOURCE] -- flip that constant to change
+     * the app's default without touching any caller. Only takes effect on
+     * the first onStartCommand while stopped; a running session keeps
+     * whatever source it started with.
+     */
+    private fun resolveAttitudeSource(intent: Intent?): NativeEngine.AttitudeSource {
+        val requested = intent?.getIntExtra(EXTRA_ATTITUDE_SOURCE, DEFAULT_ATTITUDE_SOURCE.nativeValue)
+            ?: DEFAULT_ATTITUDE_SOURCE.nativeValue
+        return NativeEngine.AttitudeSource.values().firstOrNull { it.nativeValue == requested }
+            ?: DEFAULT_ATTITUDE_SOURCE
     }
 
     private fun currentPosition(): PositionUpdate =
@@ -145,5 +161,14 @@ class DeadReckoningService : Service() {
         // cheap over binder IPC, well above the ~1 Hz rate GPS actually
         // corrects the filter at.
         private const val PUSH_INTERVAL_MS = 75L
+
+        /** Optional int extra (an [NativeEngine.AttitudeSource.nativeValue]) on the start Intent. */
+        const val EXTRA_ATTITUDE_SOURCE = "com.androidfilter.app.extra.ATTITUDE_SOURCE"
+
+        // The app's default when no EXTRA_ATTITUDE_SOURCE is supplied. Kept as
+        // the existing hand-rolled filter for now so this change is purely
+        // additive; flip to PLATFORM_ROTATION_VECTOR to make the (generally
+        // more accurate) platform fusion the default instead.
+        private val DEFAULT_ATTITUDE_SOURCE = NativeEngine.AttitudeSource.COMPLEMENTARY_FILTER
     }
 }
