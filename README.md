@@ -63,6 +63,23 @@ frame, meters and m/s:
   origin for that tracking session and seeds the filter's initial state --
   see "Starting without a live GPS fix" below for how that first fix is
   obtained.
+- **GPS position outlier gating**: every position fix after the first is
+  checked against the filter's own current uncertainty (a chi-squared test
+  on the Mahalanobis distance between the fix and the estimate,
+  `KalmanFilter9D::updateGeneric3`) before being applied. This exists
+  because GPS multipath/urban-canyon error routinely reports a deceptively
+  tight accuracy while actually being tens of meters wrong -- without
+  gating, the filter just snaps straight to it, which looks like the
+  reported position "teleporting." A fix that fails the test is dropped
+  (logged, not applied) rather than trusted; after 3 consecutive rejections
+  the next fix is forced through regardless, so a real, large change (the
+  estimate having genuinely diverged, not a one-off bad fix) doesn't get
+  rejected forever. GPS velocity updates, ZUPT, and PDR are deliberately
+  *not* gated -- ZUPT and PDR each exist specifically to correct an
+  already-diverged estimate using evidence outside the state itself, so
+  gating them would reject the correction exactly when it matters most; see
+  the `gate` parameter's doc comment in `kalman_filter.h` for the full
+  reasoning.
 - **Zero-velocity update (ZUPT)**: between GPS fixes, if the accelerometer
   magnitude's rolling variance stays below a threshold for ~0.75s (and, on
   devices with a step-counter sensor, no step landed in that window), the

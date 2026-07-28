@@ -143,6 +143,14 @@ private:
     double accumulatedRawStepLength_ = 0.0;
     bool haveStepCalibrationCheckpoint_ = false;
     Vector3 stepCalibrationCheckpointPosition_{};
+
+    // GPS position outlier gating (see onGpsFix). Counts consecutive fixes
+    // KalmanFilter9D::updatePosition has rejected as statistically
+    // implausible, so a real change too large for the gate (rather than a
+    // one-off multipath fix) still eventually gets through instead of being
+    // rejected forever -- only touched from onGpsFix, but kept under
+    // mutex_ alongside the other GPS-fix bookkeeping for consistency.
+    int consecutiveRejectedGpsPositionFixes_ = 0;
 };
 
 } // namespace androidfilter

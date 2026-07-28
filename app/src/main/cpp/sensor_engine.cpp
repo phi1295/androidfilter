@@ -132,6 +132,20 @@ constexpr double kStepLengthCalibrationGain = 0.3; // per qualifying window, not
 constexpr double kMinStepLengthScale = 0.5;
 constexpr double kMaxStepLengthScale = 2.0;
 
+// GPS position outlier gating. KalmanFilter9D::updatePosition rejects a fix
+// whose Mahalanobis distance from the current estimate is implausibly large
+// given the filter's own uncertainty plus the fix's claimed accuracy --
+// catches GPS multipath/urban-canyon error, which routinely reports a
+// deceptively tight accuracy while actually being tens of meters off, and
+// would otherwise make the estimated position visibly "teleport" to it.
+// After this many *consecutive* rejections, force the next fix through
+// regardless: a real, large change (the filter having genuinely diverged,
+// e.g. from a bug or an extended GPS gap) shouldn't be rejected forever just
+// because each individual fix looks implausible relative to a stale
+// estimate -- three in a row (at GPS's typical ~1 Hz) is a strong enough
+// signal that this isn't just one bad reflection.
+constexpr int kMaxConsecutiveRejectedGpsPositionFixes = 3;
+
 int32_t sampleIntervalUs(const ASensor* sensor) {
     int32_t minDelay = ASensor_getMinDelay(sensor);
     return minDelay > 0 ? minDelay : kFallbackSampleIntervalUs;
@@ -250,7 +264,16 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
         kalman_.reset(initialState, initialCovariance);
         haveState_ = true;
     } else {
-        kalman_.updatePosition(position, positionStdDev);
+        bool forceThrough = consecutiveRejectedGpsPositionFixes_ >= kMaxConsecutiveRejectedGpsPositionFixes;
+        bool accepted = kalman_.updatePosition(position, positionStdDev, /*gate=*/!forceThrough);
+        if (accepted) {
+            consecutiveRejectedGpsPositionFixes_ = 0;
+        } else {
+            ++consecutiveRejectedGpsPositionFixes_;
+            LOGW("GPS fix rejected as a statistical outlier (%.1fm reported accuracy); "
+                 "%d consecutive rejection(s)",
+                 horiz, consecutiveRejectedGpsPositionFixes_);
+        }
     }
 
     if (hasSpeed && hasBearing) {
@@ -282,7 +305,11 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
 
         double speedStd = std::max(0.3, static_cast<double>(speedAccuracyMetersPerSecond));
         Vector3 velocityStdDev{speedStd, speedStd, speedStd * 4.0}; // no vertical speed signal from GPS bearing/speed
-        kalman_.updateVelocity(velocity, velocityStdDev);
+        // Not gated (unlike updatePosition above): a bad bearing/speed
+        // reading shows up as a brief, smoothly-integrated speed wobble
+        // rather than the instantaneous position "teleport" a bad position
+        // fix causes, so it doesn't need the same outlier defense.
+        kalman_.updateVelocity(velocity, velocityStdDev, /*gate=*/false);
     }
 }
 
@@ -485,7 +512,12 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                             double scale = impliedSpeed / horizontalSpeed;
                             Vector3 pdrVelocity{velocity[0] * scale, velocity[1] * scale, velocity[2]};
                             double speedStd = std::max(kPdrSpeedMinStdDev, impliedSpeed * kPdrSpeedRelativeStdDev);
-                            kalman_.updateVelocity(pdrVelocity, {speedStd, speedStd, 50.0});
+                            // Not gated: PDR exists specifically to correct
+                            // an already-diverged dead-reckoned speed during
+                            // a GPS gap, so rejecting a correction for being
+                            // "too different" from the current (drifted)
+                            // estimate would defeat its purpose.
+                            kalman_.updateVelocity(pdrVelocity, {speedStd, speedStd, 50.0}, /*gate=*/false);
                         }
 
                         accumulatedRawStepLength_ += swingFactor;
@@ -582,9 +614,16 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                             static_cast<double>(event.timestamp - lastZuptTimestampNs) / 1e9 >= kZuptIntervalSeconds;
 
                         if (quiescentLongEnough && !recentStep && zuptDue) {
+                            // Not gated: ZUPT exists specifically to snap an
+                            // already-diverged velocity estimate back to
+                            // zero using independent evidence (confirmed
+                            // stationary) outside the state itself -- gating
+                            // it would reject the correction exactly when
+                            // the drift it's meant to fix is largest.
                             kalman_.updateVelocity(
                                 {0.0, 0.0, 0.0},
-                                {kZuptVelocityStdDev, kZuptVelocityStdDev, kZuptVelocityStdDev});
+                                {kZuptVelocityStdDev, kZuptVelocityStdDev, kZuptVelocityStdDev},
+                                /*gate=*/false);
                             lastZuptTimestampNs = event.timestamp;
                         }
                     }

@@ -42,12 +42,26 @@ public:
     void predict(const Vector3& rawAccelBody, const Matrix3& bodyToWorldRotation, double dtSeconds,
                  double accelNoiseStdDev, double accelBiasRandomWalkStdDev, double gravityMetersPerSecondSquared);
 
-    // Measurement update with an absolute position fix (e.g. GPS), meters, ENU.
-    void updatePosition(const Vector3& position, const Vector3& positionStdDev);
+    // Measurement update with an absolute position fix (e.g. GPS), meters,
+    // ENU. Returns true if the update was applied, false if `gate` rejected
+    // it (no state change in that case).
+    //
+    // `gate`: no default, deliberately -- every caller has to choose. Pass
+    // true for an *external* measurement that could itself be wrong (e.g.
+    // GPS position: multipath/urban-canyon error can report a deceptively
+    // tight accuracy while actually being tens of meters off, and without
+    // gating the filter just snaps to it). Pass false for a pseudo-
+    // measurement whose entire job is correcting an *already-diverged*
+    // filter state using independent evidence outside the state itself --
+    // ZUPT ("we detected the device is stationary, so true velocity is
+    // zero regardless of what the filter currently thinks") and PDR are
+    // exactly this shape, and gating them would reject the correction
+    // precisely when the drift it's meant to fix is largest.
+    bool updatePosition(const Vector3& position, const Vector3& positionStdDev, bool gate);
 
     // Measurement update with a velocity fix (e.g. GPS speed/bearing, ZUPT,
-    // or PDR), m/s, ENU.
-    void updateVelocity(const Vector3& velocity, const Vector3& velocityStdDev);
+    // or PDR), m/s, ENU. Same `gate` contract as updatePosition.
+    bool updateVelocity(const Vector3& velocity, const Vector3& velocityStdDev, bool gate);
 
     // Measurement update for the Up axis alone (e.g. barometer-derived
     // altitude, GPS-anchored -- see SensorEngine), meters.
@@ -61,7 +75,7 @@ public:
     Vector3 accelBiasBody() const { return {x_[6], x_[7], x_[8]}; }
 
 private:
-    void updateGeneric3(const Vector3& z, const Vector3& stdDev, int stateOffset);
+    bool updateGeneric3(const Vector3& z, const Vector3& stdDev, int stateOffset, bool gate);
     void updateScalar(int stateIndex, double measurement, double stdDev);
 
     Vector9 x_{};

@@ -121,7 +121,7 @@ void testAccelBiasIsEstimatedFromRepeatedZuptCorrections() {
         for (int i = 0; i < 100; ++i) { // 1 second of "walking" per cycle
             kf.predict({0.0, trueBiasNorth, 9.80665}, identity, dt, 0.05, 0.01, 9.80665);
         }
-        kf.updateVelocity({0.0, 0.0, 0.0}, {0.08, 0.08, 0.08}); // ZUPT: confirmed stopped
+        kf.updateVelocity({0.0, 0.0, 0.0}, {0.08, 0.08, 0.08}, /*gate=*/false); // ZUPT: confirmed stopped
     }
 
     auto bias = kf.accelBiasBody();
@@ -176,7 +176,7 @@ void testRepeatedVelocityUpdatesConvergeTowardZero() {
     auto vBefore = kf.velocity();
 
     for (int i = 0; i < 20; ++i) {
-        kf.updateVelocity({0.0, 0.0, 0.0}, zuptStdDev);
+        kf.updateVelocity({0.0, 0.0, 0.0}, zuptStdDev, /*gate=*/false);
     }
 
     auto vAfter = kf.velocity();
@@ -196,11 +196,67 @@ void testPositionUpdatePullsEstimateTowardMeasurement() {
     kf.reset(initState, initCov);
 
     // A tight GPS fix says we're actually 50m east.
-    kf.updatePosition({50.0, 0.0, 0.0}, {2.0, 2.0, 5.0});
+    kf.updatePosition({50.0, 0.0, 0.0}, {2.0, 2.0, 5.0}, /*gate=*/false);
 
     auto p = kf.position();
     // With P >> R, the update should land close to the measurement.
     expectNear(p[0], 50.0, 2.0, "position update convergence toward GPS fix");
+}
+
+void testGatedUpdateAcceptsAPlausibleFix() {
+    androidfilter::KalmanFilter9D kf;
+    androidfilter::Vector9 initState{}; // at origin
+    androidfilter::Matrix9 initCov{};
+    for (int i = 0; i < 9; ++i) initCov[i][i] = 100.0; // fairly uncertain (10m 1-sigma)
+    kf.reset(initState, initCov);
+
+    // 20m off against a 10m 1-sigma prior plus a 2m fix: Mahalanobis^2 =
+    // 20^2 / (100 + 4) ~= 3.8, well under the gate's threshold (16.27), so
+    // a gated update should still apply just like an ungated one.
+    bool accepted = kf.updatePosition({20.0, 0.0, 0.0}, {2.0, 2.0, 5.0}, /*gate=*/true);
+    if (!accepted) {
+        std::fprintf(stderr, "FAIL: gate rejected a statistically plausible fix\n");
+        ++gFailures;
+    }
+    expectNear(kf.position()[0], 20.0, 2.0, "gated update still converges toward a plausible fix");
+}
+
+void testGatedUpdateRejectsAnImplausibleFix() {
+    androidfilter::KalmanFilter9D kf;
+    androidfilter::Vector9 initState{}; // at origin
+    androidfilter::Matrix9 initCov{};
+    for (int i = 0; i < 9; ++i) initCov[i][i] = 100.0; // fairly uncertain (10m 1-sigma)
+    kf.reset(initState, initCov);
+
+    // 500m off against the same 10m 1-sigma prior plus a tight 1m fix:
+    // Mahalanobis^2 = 500^2 / (100 + 1) ~= 2475, nowhere close to plausible
+    // GPS noise -- exactly the kind of multipath/urban-canyon outlier the
+    // gate exists to catch. State must be unchanged.
+    bool accepted = kf.updatePosition({500.0, 0.0, 0.0}, {1.0, 1.0, 5.0}, /*gate=*/true);
+    if (accepted) {
+        std::fprintf(stderr, "FAIL: gate accepted a statistically implausible fix\n");
+        ++gFailures;
+    }
+    expectNear(kf.position()[0], 0.0, 1e-9, "rejected fix leaves position unchanged");
+}
+
+void testForceAcceptBypassesTheGateForTheSameImplausibleFix() {
+    androidfilter::KalmanFilter9D kf;
+    androidfilter::Vector9 initState{};
+    androidfilter::Matrix9 initCov{};
+    for (int i = 0; i < 9; ++i) initCov[i][i] = 100.0;
+    kf.reset(initState, initCov);
+
+    // Same implausible fix as above, but gate=false (what SensorEngine
+    // passes after several consecutive rejections) must apply it anyway.
+    // Gain = P/(P+R) = 100/101 ~= 0.99, so this converges close to the
+    // measurement even though it isn't a full snap.
+    bool accepted = kf.updatePosition({500.0, 0.0, 0.0}, {1.0, 1.0, 5.0}, /*gate=*/false);
+    if (!accepted) {
+        std::fprintf(stderr, "FAIL: gate=false still rejected the fix\n");
+        ++gFailures;
+    }
+    expectNear(kf.position()[0], 500.0, 6.0, "forced update converges even though the gate would reject it");
 }
 
 void testAttitudeStaysIdentityWhenAlignedWithWorld() {
@@ -563,6 +619,9 @@ int main() {
     testKnownAccelBiasEliminatesDriftThatWouldOtherwiseAccumulate();
     testRepeatedVelocityUpdatesConvergeTowardZero();
     testPositionUpdatePullsEstimateTowardMeasurement();
+    testGatedUpdateAcceptsAPlausibleFix();
+    testGatedUpdateRejectsAnImplausibleFix();
+    testForceAcceptBypassesTheGateForTheSameImplausibleFix();
     testAttitudeStaysIdentityWhenAlignedWithWorld();
     testAttitudeGravityRemovalAfterYawRotation();
     testQuaternionToRotationMatrixMatchesClosedFormZRotation();

@@ -106,6 +106,14 @@ Matrix9 processNoise(const ControlMatrix& b, double accelNoiseStdDev, double acc
     return q;
 }
 
+// Innovation-gating threshold for updateGeneric3's outlier rejection: the
+// 99.9th percentile of a chi-squared distribution with 3 degrees of freedom.
+// A correctly-modeled, genuine measurement should only exceed this by chance
+// about 1 time in 1000, so a rejection is a strong signal the fix itself is
+// implausible (e.g. GPS multipath) rather than just being on the noisy tail
+// of a real one.
+constexpr double kInnovationGateChiSquared3Dof = 16.27;
+
 } // namespace
 
 KalmanFilter9D::KalmanFilter9D() {
@@ -144,19 +152,19 @@ void KalmanFilter9D::predict(const Vector3& rawAccelBody, const Matrix3& bodyToW
             P_[i][j] = propagated[i][j] + q[i][j];
 }
 
-void KalmanFilter9D::updatePosition(const Vector3& position, const Vector3& positionStdDev) {
-    updateGeneric3(position, positionStdDev, 0);
+bool KalmanFilter9D::updatePosition(const Vector3& position, const Vector3& positionStdDev, bool gate) {
+    return updateGeneric3(position, positionStdDev, 0, gate);
 }
 
-void KalmanFilter9D::updateVelocity(const Vector3& velocity, const Vector3& velocityStdDev) {
-    updateGeneric3(velocity, velocityStdDev, 3);
+bool KalmanFilter9D::updateVelocity(const Vector3& velocity, const Vector3& velocityStdDev, bool gate) {
+    return updateGeneric3(velocity, velocityStdDev, 3, gate);
 }
 
 void KalmanFilter9D::updateAltitude(double altitudeMeters, double altitudeStdDev) {
     updateScalar(2, altitudeMeters, altitudeStdDev);
 }
 
-void KalmanFilter9D::updateGeneric3(const Vector3& z, const Vector3& stdDev, int offset) {
+bool KalmanFilter9D::updateGeneric3(const Vector3& z, const Vector3& stdDev, int offset, bool gate) {
     // Innovation: y = z - H x, where H selects the 3 state components at `offset`.
     Vector3 y{};
     for (int i = 0; i < 3; ++i) y[i] = z[i] - x_[offset + i];
@@ -169,6 +177,19 @@ void KalmanFilter9D::updateGeneric3(const Vector3& z, const Vector3& stdDev, int
     for (int i = 0; i < 3; ++i) s[i][i] += stdDev[i] * stdDev[i];
 
     Matrix3 sInv = invert(s);
+
+    if (gate) {
+        // Mahalanobis distance squared: y^T S^-1 y. Normalized by the
+        // filter's own uncertainty plus the measurement's claimed noise, so
+        // (unlike a fixed-distance threshold) this scales correctly whether
+        // the filter is confident (right after a good fix) or already wide
+        // open (after a long GPS gap).
+        double mahalanobisSquared = 0.0;
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                mahalanobisSquared += y[i] * sInv[i][j] * y[j];
+        if (mahalanobisSquared > kInnovationGateChiSquared3Dof) return false;
+    }
 
     // Kalman gain: K = P H^T S^-1 (9x3); H^T selects columns [offset:offset+3] of P.
     // Because bias shares covariance with position/velocity through F, this
@@ -195,6 +216,7 @@ void KalmanFilter9D::updateGeneric3(const Vector3& z, const Vector3& stdDev, int
             newP[i][j] -= sum;
         }
     P_ = newP;
+    return true;
 }
 
 void KalmanFilter9D::updateScalar(int stateIndex, double measurement, double stdDev) {
