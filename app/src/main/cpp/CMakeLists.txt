@@ -31,6 +31,11 @@ add_library(androidfilter SHARED
     realtime_thread.cpp
 )
 target_compile_options(androidfilter PRIVATE -O3 -Wall -Wextra)
+# Explicit belt-and-suspenders for the 16 KB page size requirement (see the
+# ndkVersion comment in app/build.gradle.kts) -- forces this library's ELF
+# LOAD segments to 16 KB alignment even if a future toolchain change or an
+# older NDK on someone's machine doesn't default to it.
+target_link_options(androidfilter PRIVATE "-Wl,-z,max-page-size=16384")
 
 find_library(log-lib log)
 find_library(android-lib android)

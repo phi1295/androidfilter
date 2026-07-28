@@ -7,6 +7,13 @@ plugins {
 android {
     namespace = "com.androidfilter.app"
     compileSdk = 34
+    // NDK r27+ defaults its linker to 16 KB ELF segment alignment and ships
+    // 16-KB-aligned prebuilt libraries (libc++_shared.so, from
+    // ANDROID_STL=c++_shared below) -- older NDKs produce .so files that
+    // fail Android 15+'s 16 KB page size compatibility check. Requires this
+    // exact NDK version installed via SDK Manager > SDK Tools > NDK (Side by
+    // side); bump the version string here if you install a newer one.
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "com.androidfilter.app"

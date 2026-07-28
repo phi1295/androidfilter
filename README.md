@@ -400,6 +400,14 @@ cd androidfilter
 NDK/CMake toolchain on first run, so it needs network access and the Android
 SDK's license accepted (Android Studio handles both automatically).
 
+`app/build.gradle.kts` pins `ndkVersion = "27.0.12077973"` (NDK r27) for the
+16 KB memory page size compatibility Android 15+ requires of native
+libraries -- if Android Studio doesn't have that exact version, install it
+via SDK Manager > SDK Tools > "Show Package Details" > NDK (Side by side),
+or bump the pinned string to whatever r27+ version you have. `CMakeLists.txt`
+also passes `-Wl,-z,max-page-size=16384` explicitly to `androidfilter`'s
+linker as a belt-and-suspenders, independent of the NDK's default.
+
 To re-check the native filter math in isolation after changing it, without a
 full Android build:
 
