@@ -25,7 +25,7 @@
     <uses-feature android:name="android.hardware.sensor.barometer" android:required="false" />
 
     <!-- Any app can hold this permission (protectionLevel "normal" is granted
-         automatically at install time, no runtime prompt) -- it exists to gate
+         automatically at install time, no runtime prompt); it exists to gate
          DeadReckoningService's exported binding, not to restrict who may use
          it. See README.md for how a third-party app binds to the service. -->
     <permission
