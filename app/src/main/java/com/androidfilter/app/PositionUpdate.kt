@@ -33,6 +33,14 @@ data class PositionUpdate(
     // against a good-accuracy GPS fix -- see SensorEngine::onGpsFix). False
     // means the Up axis is GPS/IMU only, which is typically noisier.
     val baroActive: Boolean,
+    // Absolute WGS84 coordinates of this fix -- origin lat/lon plus the
+    // local ENU offset, inverted natively (see geo_utils::toGeodetic).
+    // Only meaningful when [originValid]; both are 0.0 otherwise, same as
+    // [originLatitudeDeg]/[originLongitudeDeg]. This is what a map view
+    // should plot; eastMeters/northMeters are only meaningful relative to
+    // the (arbitrary, per-session) origin.
+    val currentLatitudeDeg: Double,
+    val currentLongitudeDeg: Double,
 ) : Parcelable {
     val horizontalSpeedMps: Double
         get() = sqrt(velocityEastMps * velocityEastMps + velocityNorthMps * velocityNorthMps)
@@ -47,15 +55,17 @@ data class PositionUpdate(
             originValid = false,
             originLatitudeDeg = 0.0, originLongitudeDeg = 0.0, originAltitudeMeters = 0.0,
             baroActive = false,
+            currentLatitudeDeg = 0.0, currentLongitudeDeg = 0.0,
         )
 
         /**
          * Unpacks the raw array returned by [NativeEngine.nativeGetState]:
          * [valid, px, py, pz, vx, vy, vz, positionUncertaintyMeters,
-         *  originValid, originLat, originLon, originAlt, baroActive].
+         *  originValid, originLat, originLon, originAlt, baroActive,
+         *  currentLat, currentLon].
          */
         fun fromNative(values: DoubleArray, timestampElapsedRealtimeNanos: Long): PositionUpdate {
-            if (values.size < 13) return INVALID
+            if (values.size < 15) return INVALID
             return PositionUpdate(
                 valid = values[0] != 0.0,
                 timestampElapsedRealtimeNanos = timestampElapsedRealtimeNanos,
@@ -71,6 +81,8 @@ data class PositionUpdate(
                 originLongitudeDeg = values[10],
                 originAltitudeMeters = values[11],
                 baroActive = values[12] != 0.0,
+                currentLatitudeDeg = values[13],
+                currentLongitudeDeg = values[14],
             )
         }
     }

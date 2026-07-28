@@ -87,6 +87,9 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.startButton).setOnClickListener { requestPermissionsAndStart() }
         findViewById<Button>(R.id.stopButton).setOnClickListener { stopTracking() }
         findViewById<Button>(R.id.batterySettingsButton).setOnClickListener { openBatteryOptimizationSettings() }
+        findViewById<Button>(R.id.viewOnMapButton).setOnClickListener {
+            startActivity(Intent(this, MapActivity::class.java))
+        }
 
         applySustainedPerformanceMode()
     }

@@ -313,7 +313,29 @@ than taking an in-process shortcut.
 arbitrary per-session origin (wherever the tracked device's first GPS fix
 landed) -- use `originLatitudeDeg`/`originLongitudeDeg`/`originAltitudeMeters`
 (also on `PositionUpdate`) if you need to convert back to absolute
-coordinates.
+coordinates. `PositionUpdate` also carries `currentLatitudeDeg`/
+`currentLongitudeDeg` directly, so consumers that just want a point to plot
+(a map, a location provider) don't have to redo that conversion: these are
+computed natively (`geo_utils::toGeodetic`, the algebraic inverse of the
+`toLocalEnu` conversion used to establish the origin) from the origin plus
+the current local ENU offset, and are only meaningful when `originValid` is
+true.
+
+### Testing on a map
+
+For bring-up/field testing without a rooted device or a real system
+location-provider integration, `MapActivity` (launched from MainActivity's
+"View on Map" button) binds to `DeadReckoningService` the same way any
+external client would and plots `currentLatitudeDeg`/`currentLongitudeDeg`
+as a marker on a live OSMDroid map, with the raw coordinates and current
+position uncertainty overlaid as text. It uses OSMDroid (OpenStreetMap
+tiles over plain HTTPS) rather than the Google Maps SDK specifically to
+avoid an API key and a Play Services dependency, consistent with this
+project's avoidance of `FusedLocationProviderClient` elsewhere -- the only
+new manifest permission it needs is `INTERNET`, for tile downloads. This
+view is for visual sanity-checking (walk around with the phone and watch
+the marker track your actual route) rather than a step toward the
+system-location-provider or rooted paths discussed above.
 
 `BIND_POSITION_SERVICE` is `protectionLevel="normal"`, so any app can declare
 it and be granted it automatically at install time -- there's no runtime
@@ -378,6 +400,7 @@ app/src/main/java/com/androidfilter/app/
   LocationBridge.kt           wraps LocationManager, feeds GPS fixes to native code
   DeadReckoningService.kt     foreground service; owns the native engine; AIDL server
   MainActivity.kt             demo UI; binds to the service like any external client would
+  MapActivity.kt              OSMDroid test map; plots live lat/lon from the service
   PositionUpdate.kt           Parcelable filter snapshot, shared across the AIDL boundary
 
 app/src/main/aidl/com/androidfilter/app/

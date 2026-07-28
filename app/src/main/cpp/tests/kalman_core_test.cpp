@@ -472,6 +472,23 @@ void testGeoUtilsOneDegreeNorthIsRoughly111km() {
     expectNear(p.east, 0.0, 1e-6, "one degree north has no east component");
 }
 
+void testGeoUtilsToGeodeticRoundTripsThroughToLocalEnu() {
+    androidfilter::GeoOrigin origin{47.6062, -122.3321, 56.0, true};
+    const double kTargetLat = 47.6100;
+    const double kTargetLon = -122.3400;
+    auto local = androidfilter::toLocalEnu(origin, kTargetLat, kTargetLon, 60.0);
+    auto recovered = androidfilter::toGeodetic(origin, local.east, local.north);
+    expectNear(recovered.latitudeDeg, kTargetLat, 1e-9, "toGeodetic round-trip latitude");
+    expectNear(recovered.longitudeDeg, kTargetLon, 1e-9, "toGeodetic round-trip longitude");
+}
+
+void testGeoUtilsToGeodeticAtOriginReturnsOrigin() {
+    androidfilter::GeoOrigin origin{37.0, -122.0, 10.0, true};
+    auto g = androidfilter::toGeodetic(origin, 0.0, 0.0);
+    expectNear(g.latitudeDeg, origin.latitudeDeg, 1e-9, "toGeodetic at zero offset (lat)");
+    expectNear(g.longitudeDeg, origin.longitudeDeg, 1e-9, "toGeodetic at zero offset (lon)");
+}
+
 void testPressureAltitudeIsZeroAtStandardSeaLevel() {
     expectNear(androidfilter::pressureAltitudeMeters(1013.25), 0.0, 1e-6, "pressure altitude at standard sea level");
 }
@@ -561,6 +578,8 @@ int main() {
     testMagnetometerCalibratorApplySubtractsBias();
     testGeoUtilsOriginIsZero();
     testGeoUtilsOneDegreeNorthIsRoughly111km();
+    testGeoUtilsToGeodeticRoundTripsThroughToLocalEnu();
+    testGeoUtilsToGeodeticAtOriginReturnsOrigin();
     testPressureAltitudeIsZeroAtStandardSeaLevel();
     testPressureAltitudeRoundTripsThroughTheSameFormula();
     testUpdateAltitudeConvergesTowardMeasurement();

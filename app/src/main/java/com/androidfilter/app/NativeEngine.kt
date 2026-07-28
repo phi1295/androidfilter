@@ -58,7 +58,12 @@ object NativeEngine {
     /**
      * Returns the latest filter state as
      * [valid(0/1), px, py, pz, vx, vy, vz, positionUncertaintyMeters,
-     *  originValid(0/1), originLat, originLon, originAlt, baroActive(0/1)].
+     *  originValid(0/1), originLat, originLon, originAlt, baroActive(0/1),
+     *  currentLat, currentLon].
+     * currentLat/currentLon are only meaningful when originValid is set;
+     * they're the absolute WGS84 coordinates of the current local-frame
+     * position, computed natively (see geo_utils::toGeodetic) so callers
+     * never have to redo that conversion themselves.
      */
     external fun nativeGetState(): DoubleArray
 }

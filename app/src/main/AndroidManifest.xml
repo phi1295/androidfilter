@@ -3,6 +3,9 @@
 
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- Only for MapActivity's OSMDroid tile downloads (testing/visualization
+         only; the filter itself needs no network access). -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -47,6 +50,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Testing/visualization only: plots the live filter output on an
+             OSMDroid map. Not part of the app's external API, so it stays
+             unexported unlike DeadReckoningService. -->
+        <activity
+            android:name=".MapActivity"
+            android:exported="false"
+            android:label="@string/map_activity_title" />
 
         <!-- Exported so any app on the device can bind and consume position
              updates (see README.md); android:permission requires the caller

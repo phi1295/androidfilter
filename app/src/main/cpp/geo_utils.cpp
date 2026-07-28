@@ -22,6 +22,17 @@ LocalPosition toLocalEnu(const GeoOrigin& origin, double latitudeDeg, double lon
     return p;
 }
 
+GeoPosition toGeodetic(const GeoOrigin& origin, double eastMeters, double northMeters) {
+    double refLatRad = origin.latitudeDeg * kDegToRad;
+    double dLatRad = northMeters / kEarthRadiusMeters;
+    double dLonRad = eastMeters / (kEarthRadiusMeters * std::cos(refLatRad));
+
+    GeoPosition g;
+    g.latitudeDeg = origin.latitudeDeg + dLatRad / kDegToRad;
+    g.longitudeDeg = origin.longitudeDeg + dLonRad / kDegToRad;
+    return g;
+}
+
 double pressureAltitudeMeters(double pressureHpa) {
     return 44330.0 * (1.0 - std::pow(pressureHpa / kStandardSeaLevelPressureHpa, 1.0 / 5.255));
 }
