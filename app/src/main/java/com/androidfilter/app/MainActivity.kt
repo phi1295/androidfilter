@@ -174,7 +174,8 @@ class MainActivity : AppCompatActivity() {
      */
     private fun applySustainedPerformanceMode() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
-        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_SUSTAINED_PERFORMANCE_MODE)) return
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (!powerManager.isSustainedPerformanceModeSupported) return
         window.setSustainedPerformanceMode(true)
     }
 }
