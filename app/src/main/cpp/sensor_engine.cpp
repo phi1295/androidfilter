@@ -101,6 +101,22 @@ constexpr double kPdrMinDirectionSpeedMps = 0.2; // below this, current velocity
 constexpr double kPdrSpeedRelativeStdDev = 0.20; // 20% of implied speed, 1-sigma -- uncalibrated step-length model
 constexpr double kPdrSpeedMinStdDev = 0.2; // m/s, floor for slow/short steps
 
+// Hard plausibility ceiling on PDR-implied speed (stepLength / stepDt),
+// independent of pdr_utils.cpp's own step-*length* clamp (0.2-2.0m): that
+// clamp alone doesn't bound speed, since a 2.0m clamped step length divided
+// by the minimum accepted interval (kMinStepIntervalSeconds, 0.2s) still
+// implies 10 m/s. A single spurious/double-triggered step detection, or a
+// momentarily corrupted vertical-accel swing window (e.g. right at a
+// stationary-to-moving transition), can hit that combination even though
+// no real pedestrian pace does. Because PDR is deliberately ungated (see
+// updateVelocity's `gate` parameter -- it exists to correct an
+// already-diverged estimate, so gating it would defeat its purpose), an
+// implausible implied speed would otherwise be applied unconditionally,
+// rescaling velocity to a wildly wrong value that predict() then
+// integrates every subsequent sample -- visible as the position jumping,
+// same symptom as an ungated GPS outlier but without GPS involved at all.
+constexpr double kMaxPlausiblePdrSpeedMps = 4.0; // ~14.4 km/h, a brisk run
+
 // GPS-bearing yaw recalibration. Analogous to the barometer's
 // baroOffsetMeters_ re-anchoring: the attitude estimate's yaw is otherwise
 // only ever corrected by the magnetometer (or platform fusion), which can
@@ -503,24 +519,40 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                             weinbergStepLengthMeters(swing, kWeinbergStepLengthConstant * stepLengthScale_);
                         double impliedSpeed = stepLength / stepDt;
 
-                        Vector3 velocity = kalman_.velocity();
-                        double horizontalSpeed = std::sqrt(velocity[0] * velocity[0] + velocity[1] * velocity[1]);
-                        if (horizontalSpeed >= kPdrMinDirectionSpeedMps) {
-                            // Rescale the existing horizontal velocity to the
-                            // PDR-implied speed, keeping its direction as-is
-                            // (see the PDR comment block above for why).
-                            double scale = impliedSpeed / horizontalSpeed;
-                            Vector3 pdrVelocity{velocity[0] * scale, velocity[1] * scale, velocity[2]};
-                            double speedStd = std::max(kPdrSpeedMinStdDev, impliedSpeed * kPdrSpeedRelativeStdDev);
-                            // Not gated: PDR exists specifically to correct
-                            // an already-diverged dead-reckoned speed during
-                            // a GPS gap, so rejecting a correction for being
-                            // "too different" from the current (drifted)
-                            // estimate would defeat its purpose.
-                            kalman_.updateVelocity(pdrVelocity, {speedStd, speedStd, 50.0}, /*gate=*/false);
-                        }
+                        if (impliedSpeed > kMaxPlausiblePdrSpeedMps) {
+                            // Treat the whole step as a misfire: skip both
+                            // the velocity correction and the step-length
+                            // calibration accumulation below, since folding
+                            // a bad swing measurement into
+                            // accumulatedRawStepLength_ would also corrupt
+                            // GPS-anchored step-length calibration.
+                            LOGW("PDR step implies %.2f m/s (swing=%.2fm/s^2, stepDt=%.2fs), exceeding the %.1f "
+                                 "m/s plausibility ceiling; treating as a misfire and skipping",
+                                 impliedSpeed, swing, stepDt, kMaxPlausiblePdrSpeedMps);
+                        } else {
+                            Vector3 velocity = kalman_.velocity();
+                            double horizontalSpeed =
+                                std::sqrt(velocity[0] * velocity[0] + velocity[1] * velocity[1]);
+                            if (horizontalSpeed >= kPdrMinDirectionSpeedMps) {
+                                // Rescale the existing horizontal velocity to
+                                // the PDR-implied speed, keeping its
+                                // direction as-is (see the PDR comment block
+                                // above for why).
+                                double scale = impliedSpeed / horizontalSpeed;
+                                Vector3 pdrVelocity{velocity[0] * scale, velocity[1] * scale, velocity[2]};
+                                double speedStd =
+                                    std::max(kPdrSpeedMinStdDev, impliedSpeed * kPdrSpeedRelativeStdDev);
+                                // Not gated: PDR exists specifically to
+                                // correct an already-diverged dead-reckoned
+                                // speed during a GPS gap, so rejecting a
+                                // correction for being "too different" from
+                                // the current (drifted) estimate would
+                                // defeat its purpose.
+                                kalman_.updateVelocity(pdrVelocity, {speedStd, speedStd, 50.0}, /*gate=*/false);
+                            }
 
-                        accumulatedRawStepLength_ += swingFactor;
+                            accumulatedRawStepLength_ += swingFactor;
+                        }
                     }
 
                     lastStepTimestampNs = event.timestamp;

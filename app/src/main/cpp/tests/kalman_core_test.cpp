@@ -609,6 +609,33 @@ void testWeinbergStepLengthHandlesNegativeSwingGracefully() {
     expectNear(result, 0.2, 1e-9, "weinberg step length floor for negative input");
 }
 
+void testWeinbergStepLengthCeilingDividedByMinIntervalExceedsPdrSpeedCeiling() {
+    // Documents exactly why SensorEngine needs its own plausibility ceiling
+    // on PDR-*implied speed*, separate from this step-*length* clamp: the
+    // length clamp alone doesn't bound speed, since the max clamped step
+    // length (2.0m) divided by the minimum accepted step interval
+    // (kMinStepIntervalSeconds in sensor_engine.cpp, 0.2s) still implies
+    // 10 m/s -- comfortably above SensorEngine's 4.0 m/s
+    // kMaxPlausiblePdrSpeedMps ceiling. A single spurious/double-triggered
+    // step can hit this combination even though no real pedestrian pace
+    // does, so SensorEngine has to catch it explicitly (see the
+    // ASENSOR_TYPE_STEP_DETECTOR case). If pdr_utils.cpp's clamp bounds or
+    // sensor_engine.cpp's min step interval ever change, this test should
+    // be revisited alongside SensorEngine's own ceiling.
+    double maxClampedStepLength = androidfilter::weinbergStepLengthMeters(1000000.0, 0.5); // forces the 2.0m ceiling
+    double minPlausibleStepIntervalSeconds = 0.2; // mirrors kMinStepIntervalSeconds in sensor_engine.cpp
+    double worstCaseImpliedSpeed = maxClampedStepLength / minPlausibleStepIntervalSeconds;
+    double sensorEngineMaxPlausiblePdrSpeedMps = 4.0; // mirrors kMaxPlausiblePdrSpeedMps in sensor_engine.cpp
+
+    if (worstCaseImpliedSpeed <= sensorEngineMaxPlausiblePdrSpeedMps) {
+        std::fprintf(stderr,
+            "FAIL: worst-case PDR-implied speed (%.2f m/s) no longer exceeds "
+            "SensorEngine's plausibility ceiling -- its check may now be dead code\n",
+            worstCaseImpliedSpeed);
+        ++gFailures;
+    }
+}
+
 } // namespace
 
 int main() {
@@ -647,6 +674,7 @@ int main() {
     testWeinbergStepLengthClampsToFloorForTinySwing();
     testWeinbergStepLengthClampsToCeilingForHugeSwing();
     testWeinbergStepLengthHandlesNegativeSwingGracefully();
+    testWeinbergStepLengthCeilingDividedByMinIntervalExceedsPdrSpeedCeiling();
 
     if (gFailures == 0) {
         std::printf("All native core tests passed.\n");

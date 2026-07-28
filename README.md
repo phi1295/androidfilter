@@ -114,6 +114,21 @@ frame, meters and m/s:
   adjusts a bounded scale multiplier toward whatever ratio would have made
   them match -- the same re-anchoring pattern as the barometer and yaw,
   applied to stride length.
+- **PDR implied-speed plausibility ceiling**: `pdr_utils.cpp`'s clamp
+  bounds step *length* (0.2-2.0m), but that alone doesn't bound implied
+  *speed* -- the 2.0m ceiling divided by the shortest accepted step
+  interval (`kMinStepIntervalSeconds`, 0.2s) still implies 10 m/s, which a
+  single spurious/double-triggered step detection (or a momentarily
+  corrupted acceleration-swing window, e.g. right at a stationary-to-moving
+  transition) can reach even though no real pedestrian pace does. Since
+  PDR's velocity update is deliberately ungated (see below), an implausible
+  implied speed would otherwise apply unconditionally and get integrated by
+  every subsequent `predict()` call -- visible as the position jumping,
+  the same symptom an ungated GPS outlier causes, but reachable with GPS
+  off entirely. `SensorEngine` checks implied speed against a hard 4.0 m/s
+  ceiling (`kMaxPlausiblePdrSpeedMps`) before applying it, and skips the
+  whole step (both the velocity update and the step-length calibration
+  accumulation) if it's exceeded, logging the rejection.
 - **Barometer (where present)**: pressure readings give a precise *relative*
   altitude -- a decent MEMS barometer resolves well under a meter of change
   -- but their absolute value drifts with local weather (a passing pressure
