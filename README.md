@@ -278,10 +278,13 @@ flag and re-binds (starting the service too, if it somehow isn't already
 running) so the UI reflects reality whether *it* or `BootReceiver` was
 responsible for the service currently running.
 
-This only auto-resumes what the user last chose -- a fresh install stays off
-until the first manual Start (`ACCESS_FINE_LOCATION` has to be granted
-through that flow anyway), and explicitly stopping clears the flag so a
-later reboot won't bring it back until Start is tapped again. If location
+The flag defaults to *on*, so a fresh install starts tracking the first
+time `MainActivity` is opened -- no Start tap required, just the permission
+prompt that implies -- and Start/Stop become a pause/resume control on top
+of that default rather than a gate you have to open every session.
+Explicitly stopping sets the flag to off, so it stays off across future
+launches and reboots until Start is tapped again; tapping Start (or
+granting the permission prompt on first launch) sets it back to on. If location
 permission has been revoked since the flag was last set to on,
 `BootReceiver` silently does nothing (a background receiver has no UI to
 re-request a permission from); open the app and tap Start again in that
