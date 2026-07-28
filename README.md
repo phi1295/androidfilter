@@ -103,6 +103,23 @@ frame, meters and m/s:
   "device orientation isn't direction of travel" problem PDR deliberately
   didn't try to solve, at least during the fraction of time GPS is
   actually available.
+- **Hard-iron magnetometer calibration**: GPS-bearing recalibration only
+  runs while GPS is available, so it can't touch a heading bias that
+  develops or persists *during* a gap. `MagnetometerCalibrator`
+  (complementary-filter mode only) attacks the dominant fixable piece of
+  that directly: every phone has some fixed magnetic offset of its own
+  (speaker magnet, camera actuator), which -- unlike an acute disturbance
+  -- is stable enough to still look like a plausible Earth field in
+  magnitude while pointing the wrong way. It tracks the running min/max of
+  each raw magnetometer axis as the phone naturally rotates through
+  different orientations during use, estimates the bias as the midpoint of
+  that range per axis, and subtracts it before readings reach
+  `AttitudeEstimator::correct()`. Opportunistic, not a blocking calibration
+  step -- it converges gradually and only if the phone actually rotates
+  through some variety of orientations; held perfectly still, the estimate
+  just stays near zero (safe, not useful). It doesn't touch environmental
+  disturbances (a building's steel frame) or soft-iron distortion (would
+  need a full ellipsoid fit) -- only the device's own offset.
 
 Attitude (`attitude_estimator.cpp`) is, by default, a direction-cosine-matrix
 complementary filter: the gyroscope is integrated for fast response,
@@ -111,10 +128,11 @@ continuously nudged back toward the absolute orientation implied by gravity
 gyro integration would. `correct()` also rejects the magnetometer reading
 outright (coasting on gyro alone for that sample) when its magnitude falls
 outside Earth's plausible field range (~15-90 uT, deliberately wider than
-the true ~25-65 uT range since there's no hard/soft-iron calibration to
-correct an uncalibrated baseline shift) -- a cheap guard against acute local
-interference (a speaker magnet, a steel desk, an elevator) contaminating
-the heading estimate.
+the true ~25-65 uT range to admit an uncalibrated baseline shift) -- a
+cheap guard against acute local interference (a speaker magnet, a steel
+desk, an elevator) contaminating the heading estimate, distinct from and
+complementary to the hard-iron calibration above (which handles the
+device's own *persistent* offset, not momentary disturbances).
 
 ### Attitude source: this app's filter, or the phone's own AHRS
 
@@ -188,21 +206,23 @@ itself into a performance problem.
 serious: the lat/lon-to-local-meters conversion (`geo_utils.cpp`) uses a
 flat-earth approximation good for the few-kilometer spans typical of a
 walk/run, not long-range navigation; with the default `kComplementaryFilter`
-attitude source, the magnetometer is used uncalibrated (no hard/soft-iron
-correction) beyond the plausible-magnitude rejection described above, so a
-*sustained* local disturbance can still bias yaw for as long as it lasts
-(this is specifically what `kPlatformRotationVector` mitigates, see above);
-GPS-bearing yaw recalibration only runs while GPS is actually available and
-moving fast enough (>= 1 m/s) for course-over-ground to be meaningful, so it
-can't help *during* a GPS gap, only leave heading better-calibrated going
-into one; and indoors/without GPS, position accuracy while actually moving
-rests on PDR's step-length model and whatever heading calibration was last
-achieved -- ZUPT (stopped) and PDR (walking/running) between them bound
-*speed* fairly well through a gap, but heading itself only gets corrected
-when GPS is present, so a heading bias that develops or persists entirely
-within a single GPS-less stretch (e.g. walking indoors from the start) will
-still steer the dead-reckoned path consistently wrong even though its pace
-stays about right.
+attitude source, hard-iron calibration only corrects the device's own fixed
+magnetic offset, not soft-iron distortion or environmental/external
+disturbances (a building's steel frame), and only converges at all if the
+phone rotates through some variety of orientations during the session (this
+is specifically what `kPlatformRotationVector` generally handles better,
+see above); GPS-bearing yaw recalibration only runs while GPS is actually
+available and moving fast enough (>= 1 m/s) for course-over-ground to be
+meaningful, so it can't help *during* a GPS gap, only leave heading
+better-calibrated going into one; and indoors/without GPS, position
+accuracy while actually moving rests on PDR's step-length model and
+whatever heading calibration was last achieved -- ZUPT (stopped) and PDR
+(walking/running) between them bound *speed* fairly well through a gap, but
+a heading bias from an environmental disturbance or un-converged hard-iron
+estimate that develops or persists entirely within a single GPS-less
+stretch (e.g. walking indoors from the start) will still steer the
+dead-reckoned path consistently wrong even though its pace stays about
+right.
 
 ## Using it from another app
 
@@ -265,7 +285,7 @@ tools) -- this repo was built and its native math tested in a sandbox with
 no Android SDK available, so the Gradle/CMake/NDK build itself has not been
 run end-to-end. What *has* been verified:
 
-- `app/src/main/cpp/{kalman_filter,attitude_estimator,geo_utils,pdr_utils}.{h,cpp}`
+- `app/src/main/cpp/{kalman_filter,attitude_estimator,geo_utils,pdr_utils,magnetometer_calibrator}.{h,cpp}`
   (the Android-independent math core) compile cleanly and pass the tests in
   `app/src/main/cpp/tests/` with a plain desktop C++17 compiler.
 - `sensor_engine.cpp`, `jni_bridge.cpp`, and `realtime_thread.cpp` (the
@@ -292,6 +312,7 @@ full Android build:
 cd app/src/main/cpp
 g++ -std=c++17 -O2 -Wall -Wextra \
   tests/kalman_core_test.cpp kalman_filter.cpp attitude_estimator.cpp geo_utils.cpp pdr_utils.cpp \
+  magnetometer_calibrator.cpp \
   -o /tmp/kalman_core_test
 /tmp/kalman_core_test
 ```
@@ -305,6 +326,7 @@ app/src/main/cpp/
   attitude_estimator.{h,cpp}  gyro+accel+mag complementary filter (DCM-based)
   geo_utils.{h,cpp}       lat/lon <-> local ENU meters, barometric pressure <-> altitude
   pdr_utils.{h,cpp}       Weinberg step-length model for step-based dead reckoning
+  magnetometer_calibrator.{h,cpp}  opportunistic hard-iron magnetometer calibration
   realtime_thread.{h,cpp} best-effort thread priority elevation
   sensor_engine.{h,cpp}   NDK sensor read loop, owns the filter + attitude estimator
   jni_bridge.cpp          JNI entry points called from NativeEngine.kt

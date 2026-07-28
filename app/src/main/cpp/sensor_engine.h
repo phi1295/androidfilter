@@ -75,7 +75,10 @@ struct EngineSnapshot {
 // with weather, so they're periodically re-anchored (baroOffsetMeters_)
 // against GPS altitude whenever a reasonably accurate fix arrives, and GPS
 // course-over-ground (when moving with a good fix) similarly re-anchors the
-// attitude estimate's yaw -- see onGpsFix for all three.
+// attitude estimate's yaw -- see onGpsFix for all three. In complementary-
+// filter mode, raw magnetometer readings are also opportunistically
+// hard-iron-calibrated (see MagnetometerCalibrator) before they reach
+// AttitudeEstimator::correct().
 class SensorEngine {
 public:
     SensorEngine();

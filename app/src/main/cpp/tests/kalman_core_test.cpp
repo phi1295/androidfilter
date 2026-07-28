@@ -11,6 +11,7 @@
 #include "../attitude_estimator.h"
 #include "../geo_utils.h"
 #include "../kalman_filter.h"
+#include "../magnetometer_calibrator.h"
 #include "../pdr_utils.h"
 
 namespace {
@@ -292,6 +293,66 @@ void testAttitudeCorrectRejectsImplausibleMagneticMagnitude() {
     }
 }
 
+void testMagnetometerCalibratorConvergesToKnownBias() {
+    androidfilter::MagnetometerCalibrator calibrator;
+
+    // True Earth field magnitude (uT) and a device-specific hard-iron bias.
+    const double fieldMagnitude = 45.0;
+    const androidfilter::Vector3 trueBias{5.0, -3.0, 2.0};
+
+    // Six axis-aligned orientations are enough for each axis to see the
+    // field swing through its full +/-fieldMagnitude range, so min/max
+    // converges exactly (not just approximately) to trueBias.
+    androidfilter::Vector3 directions[6] = {
+        {1.0, 0.0, 0.0}, {-1.0, 0.0, 0.0},
+        {0.0, 1.0, 0.0}, {0.0, -1.0, 0.0},
+        {0.0, 0.0, 1.0}, {0.0, 0.0, -1.0},
+    };
+    for (const auto& direction : directions) {
+        androidfilter::Vector3 reading{
+            fieldMagnitude * direction[0] + trueBias[0],
+            fieldMagnitude * direction[1] + trueBias[1],
+            fieldMagnitude * direction[2] + trueBias[2],
+        };
+        calibrator.observe(reading);
+    }
+
+    auto bias = calibrator.biasEstimate();
+    expectNear(bias[0], trueBias[0], 1e-9, "magnetometer calibrator bias x");
+    expectNear(bias[1], trueBias[1], 1e-9, "magnetometer calibrator bias y");
+    expectNear(bias[2], trueBias[2], 1e-9, "magnetometer calibrator bias z");
+}
+
+void testMagnetometerCalibratorIgnoresImplausibleOutlier() {
+    androidfilter::MagnetometerCalibrator calibrator;
+
+    // A huge disturbance reading first -- should be ignored entirely, not
+    // just permanently widen the range.
+    calibrator.observe({500.0, 0.0, 0.0});
+    auto biasAfterOutlier = calibrator.biasEstimate();
+    expectNear(biasAfterOutlier[0], 0.0, 1e-9, "outlier alone leaves bias at zero (x)");
+    expectNear(biasAfterOutlier[1], 0.0, 1e-9, "outlier alone leaves bias at zero (y)");
+    expectNear(biasAfterOutlier[2], 0.0, 1e-9, "outlier alone leaves bias at zero (z)");
+
+    // Plausible readings afterward should still be tracked normally --
+    // i.e. the outlier didn't leave the calibrator in a broken state.
+    calibrator.observe({45.0, 0.0, 0.0});
+    calibrator.observe({-45.0, 0.0, 0.0});
+    auto bias = calibrator.biasEstimate();
+    expectNear(bias[0], 0.0, 1e-9, "calibrator recovers after ignoring an outlier");
+}
+
+void testMagnetometerCalibratorApplySubtractsBias() {
+    androidfilter::MagnetometerCalibrator calibrator;
+    calibrator.observe({50.0, -3.0, 2.0});
+    calibrator.observe({-40.0, -3.0, 2.0}); // bias.x = (50-40)/2 = 5
+
+    auto calibrated = calibrator.apply({50.0, -3.0, 2.0});
+    expectNear(calibrated[0], 45.0, 1e-9, "apply subtracts the bias estimate (x)");
+    expectNear(calibrated[1], 0.0, 1e-9, "apply subtracts the bias estimate (y)");
+    expectNear(calibrated[2], 0.0, 1e-9, "apply subtracts the bias estimate (z)");
+}
+
 void testGeoUtilsOriginIsZero() {
     androidfilter::GeoOrigin origin{37.0, -122.0, 10.0, true};
     auto p = androidfilter::toLocalEnu(origin, 37.0, -122.0, 10.0);
@@ -381,6 +442,9 @@ int main() {
     testRotateYawRotatesHeadingByGivenAngle();
     testRotateYawPreservesVerticalComponent();
     testAttitudeCorrectRejectsImplausibleMagneticMagnitude();
+    testMagnetometerCalibratorConvergesToKnownBias();
+    testMagnetometerCalibratorIgnoresImplausibleOutlier();
+    testMagnetometerCalibratorApplySubtractsBias();
     testGeoUtilsOriginIsZero();
     testGeoUtilsOneDegreeNorthIsRoughly111km();
     testPressureAltitudeIsZeroAtStandardSeaLevel();

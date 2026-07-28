@@ -17,6 +17,8 @@ add_library(filter_core STATIC
     geo_utils.cpp
     pdr_utils.h
     pdr_utils.cpp
+    magnetometer_calibrator.h
+    magnetometer_calibrator.cpp
 )
 target_include_directories(filter_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(filter_core PRIVATE -O3 -Wall -Wextra)

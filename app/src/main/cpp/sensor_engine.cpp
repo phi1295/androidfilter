@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "magnetometer_calibrator.h"
 #include "pdr_utils.h"
 #include "realtime_thread.h"
 
@@ -317,6 +318,9 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
 
     Vector3 latestMag{1.0, 0.0, 0.0};
     bool haveMag = false;
+    // Opportunistic hard-iron calibration: only matters in complementary-
+    // filter mode (mag is only enabled there in the first place).
+    MagnetometerCalibrator magnetometerCalibrator;
 
     // ZUPT state: purely internal to this thread's algorithm, never touched
     // from onGpsFix/snapshot(), so it doesn't need to live behind mutex_.
@@ -359,7 +363,9 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                     break;
                 }
                 case ASENSOR_TYPE_MAGNETIC_FIELD: {
-                    latestMag = {event.vector.x, event.vector.y, event.vector.z};
+                    Vector3 rawMag{event.vector.x, event.vector.y, event.vector.z};
+                    magnetometerCalibrator.observe(rawMag);
+                    latestMag = magnetometerCalibrator.apply(rawMag);
                     haveMag = true;
                     break;
                 }
