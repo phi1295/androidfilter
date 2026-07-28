@@ -176,16 +176,20 @@ estimation, usually tuned per-device by the OEM. `SensorEngine` can use
 either that or its own hand-rolled complementary filter, chosen per session
 via `SensorEngine::start`'s `attitudeSource` argument:
 
-- `AttitudeSource::kComplementaryFilter` (default): this repo's own DCM
-  filter, described above. Fully transparent and independently unit-tested,
-  but the magnetometer is used **uncalibrated** (no hard/soft-iron
-  correction) -- see "Known limitations" below.
-- `AttitudeSource::kPlatformRotationVector`: consumes
+- `AttitudeSource::kComplementaryFilter`: this repo's own DCM filter,
+  described above. Fully transparent and independently unit-tested, but its
+  magnetometer hard-iron calibration and gyro bias estimation both need the
+  device to actually rotate through varied orientations during the session
+  to converge -- a phone held steady the whole time never gives it that, so
+  yaw can stay wrong for the entire session. See "Known limitations" below.
+- `AttitudeSource::kPlatformRotationVector` (default): consumes
   `ASENSOR_TYPE_ROTATION_VECTOR` directly (still via the NDK, so this stays
   off the Java/Dalvik path same as everything else here). Generally more
-  accurate since it gets proper calibration, at the cost of being a
-  per-OEM black box. Falls back to the complementary filter automatically,
-  with a log warning, if a device has no rotation vector sensor.
+  accurate since its calibration persists across the phone's whole usage
+  history rather than needing to reconverge each session, at the cost of
+  being a per-OEM black box. Falls back to the complementary filter
+  automatically, with a log warning, if a device has no rotation vector
+  sensor.
 
 From Kotlin, this is `NativeEngine.AttitudeSource.COMPLEMENTARY_FILTER` or
 `.PLATFORM_ROTATION_VECTOR`. Two ways to select it:
@@ -239,15 +243,16 @@ itself into a performance problem.
 **Known limitations**, worth knowing before relying on this for anything
 serious: the lat/lon-to-local-meters conversion (`geo_utils.cpp`) uses a
 flat-earth approximation good for the few-kilometer spans typical of a
-walk/run, not long-range navigation; with the default `kComplementaryFilter`
-attitude source, hard-iron calibration only corrects the device's own fixed
-magnetic offset, not soft-iron distortion or environmental/external
-disturbances (a building's steel frame -- gyro bias estimation helps here
-too, but only to the extent the gyro's own bias, not the magnetometer's
-wrong-but-plausible reading, is the limiting factor), and only converges at
-all if the phone rotates through some variety of orientations during the
-session (this is specifically what `kPlatformRotationVector` generally
-handles better, see above); GPS-bearing yaw recalibration only runs while
+walk/run, not long-range navigation; with `kComplementaryFilter` (not the
+default, but still available), hard-iron calibration only corrects the
+device's own fixed magnetic offset, not soft-iron distortion or
+environmental/external disturbances (a building's steel frame -- gyro bias
+estimation helps here too, but only to the extent the gyro's own bias, not
+the magnetometer's wrong-but-plausible reading, is the limiting factor), and
+only converges at all if the phone rotates through some variety of
+orientations during the session (this is specifically what
+`kPlatformRotationVector`, the default, generally handles better, see
+above); GPS-bearing yaw recalibration only runs while
 GPS is actually available and moving fast enough (>= 1 m/s) for
 course-over-ground to be meaningful, so it can't help *during* a GPS gap,
 only leave heading better-calibrated going into one; the accelerometer- and
