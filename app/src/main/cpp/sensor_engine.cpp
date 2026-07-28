@@ -162,6 +162,18 @@ constexpr double kMaxStepLengthScale = 2.0;
 // signal that this isn't just one bad reflection.
 constexpr int kMaxConsecutiveRejectedGpsPositionFixes = 3;
 
+// The origin-establishing fix itself is never gated (there's no prior state
+// to compare it against), so if *it* was inaccurate -- a "cold" first GPS
+// lock, or a stale/network-based last-known-location seed -- the fixes that
+// should correct it would otherwise look like implausible outliers relative
+// to that bad anchor and get caught by the same gate meant to protect
+// against multipath, rather than being the thing that fixes it. Skip gating
+// entirely for this many fixes right after the origin is established
+// (including the one that established it) so the estimate gets a real
+// chance to settle onto actual GPS data first; outlier protection only
+// takes over once there's been a bit of genuine convergence to protect.
+constexpr int kMinPositionFixesBeforeGating = 3;
+
 int32_t sampleIntervalUs(const ASensor* sensor) {
     int32_t minDelay = ASensor_getMinDelay(sensor);
     return minDelay > 0 ? minDelay : kFallbackSampleIntervalUs;
@@ -279,8 +291,11 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
         for (int i = 6; i < 9; ++i) initialCovariance[i][i] = kInitialAccelBiasStdDev * kInitialAccelBiasStdDev;
         kalman_.reset(initialState, initialCovariance);
         haveState_ = true;
+        positionFixesSinceOrigin_ = 1; // the origin-establishing fix itself counts
     } else {
-        bool forceThrough = consecutiveRejectedGpsPositionFixes_ >= kMaxConsecutiveRejectedGpsPositionFixes;
+        ++positionFixesSinceOrigin_;
+        bool warmingUp = positionFixesSinceOrigin_ <= kMinPositionFixesBeforeGating;
+        bool forceThrough = warmingUp || consecutiveRejectedGpsPositionFixes_ >= kMaxConsecutiveRejectedGpsPositionFixes;
         bool accepted = kalman_.updatePosition(position, positionStdDev, /*gate=*/!forceThrough);
         if (accepted) {
             consecutiveRejectedGpsPositionFixes_ = 0;

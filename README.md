@@ -79,7 +79,15 @@ frame, meters and m/s:
   already-diverged estimate using evidence outside the state itself, so
   gating them would reject the correction exactly when it matters most; see
   the `gate` parameter's doc comment in `kalman_filter.h` for the full
-  reasoning.
+  reasoning. The origin-establishing fix itself is never gated either (no
+  prior state exists to compare it against yet) -- so if *that* fix was
+  inaccurate (a "cold" first GPS lock, or a stale/network-based last-known-
+  location seed), gating is also skipped for the next
+  `kMinPositionFixesBeforeGating` (3) fixes after it, letting the estimate
+  actually settle onto real GPS data before outlier protection takes over.
+  Without this, a bad anchor could get "protected" by the same gate meant to
+  reject bad data, since accurate fixes correcting it would themselves look
+  like implausible outliers relative to the bad anchor.
 - **Zero-velocity update (ZUPT)**: between GPS fixes, if the accelerometer
   magnitude's rolling variance stays below a threshold for ~0.75s (and, on
   devices with a step-counter sensor, no step landed in that window), the

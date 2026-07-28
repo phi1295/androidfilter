@@ -151,6 +151,16 @@ private:
     // rejected forever -- only touched from onGpsFix, but kept under
     // mutex_ alongside the other GPS-fix bookkeeping for consistency.
     int consecutiveRejectedGpsPositionFixes_ = 0;
+
+    // Counts position fixes received since the origin was established
+    // (including the one that established it). The origin itself is never
+    // gated -- there's no prior state to compare it against -- so if it
+    // came from an inaccurate fix (a "cold" first GPS lock, or a stale/
+    // network-based last-known-location seed), the very corrections that
+    // should fix it would otherwise look like implausible outliers relative
+    // to that bad anchor and get rejected by the same gate meant to protect
+    // against multipath. See kMinPositionFixesBeforeGating in onGpsFix.
+    int positionFixesSinceOrigin_ = 0;
 };
 
 } // namespace androidfilter
