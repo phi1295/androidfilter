@@ -73,12 +73,17 @@ struct EngineSnapshot {
 // pdr_utils.h), a barometer (where present) refines the Up axis: pressure
 // readings give a precise *relative* altitude but drift in absolute terms
 // with weather, so they're periodically re-anchored (baroOffsetMeters_)
-// against GPS altitude whenever a reasonably accurate fix arrives, and GPS
+// against GPS altitude whenever a reasonably accurate fix arrives, GPS
 // course-over-ground (when moving with a good fix) similarly re-anchors the
-// attitude estimate's yaw -- see onGpsFix for all three. In complementary-
-// filter mode, raw magnetometer readings are also opportunistically
+// attitude estimate's yaw, and GPS-implied distance over a large-enough
+// walking window recalibrates PDR's step-length scale toward the actual
+// user's stride -- see onGpsFix for all three. In complementary-filter
+// mode, raw magnetometer readings are also opportunistically
 // hard-iron-calibrated (see MagnetometerCalibrator) before they reach
-// AttitudeEstimator::correct().
+// AttitudeEstimator::correct(), and the gyroscope's own bias is estimated
+// from confirmed-stationary windows (see AttitudeEstimator::updateGyroBias).
+// KalmanFilter9D's own accelerometer-bias state means every one of the
+// corrections above also refines *that* estimate, not just its symptom.
 class SensorEngine {
 public:
     SensorEngine();
@@ -114,7 +119,7 @@ private:
 
     mutable std::mutex mutex_;
     AttitudeEstimator attitude_;
-    KalmanFilter6D kalman_;
+    KalmanFilter9D kalman_;
     GeoOrigin origin_;
     bool haveState_ = false;
     int64_t lastGyroTimestampNs_ = 0;
@@ -128,6 +133,16 @@ private:
     double lastRawPressureAltitudeMeters_ = 0.0;
     bool haveBaroCalibration_ = false;
     double baroOffsetMeters_ = 0.0;
+
+    // GPS-anchored step-length (Weinberg K) calibration. Touched from both
+    // the sensor thread (each step adds to accumulatedRawStepLength_) and
+    // onGpsFix (each fix may compare accumulated GPS distance to
+    // accumulated PDR-implied distance and adjust stepLengthScale_), so
+    // these live under mutex_ too.
+    double stepLengthScale_ = 1.0;
+    double accumulatedRawStepLength_ = 0.0;
+    bool haveStepCalibrationCheckpoint_ = false;
+    Vector3 stepCalibrationCheckpointPosition_{};
 };
 
 } // namespace androidfilter

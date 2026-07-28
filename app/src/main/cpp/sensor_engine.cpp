@@ -20,9 +20,32 @@ namespace {
 constexpr double kGravityMetersPerSecondSquared = 9.80665;
 constexpr int kSensorQueueIdent = 1;
 constexpr int32_t kFallbackSampleIntervalUs = 5000; // 200 Hz, if a sensor reports no min delay
-constexpr double kAccelNoiseStdDev = 0.35; // m/s^2, typical phone MEMS accelerometer
+// Remaining accelerometer noise density *after* bias removal (KalmanFilter9D
+// separately estimates and subtracts the persistent bias itself -- see
+// below -- so this is pure sensor noise, not the old 6-state filter's
+// combined noise+bias figure).
+constexpr double kAccelNoiseStdDev = 0.08; // m/s^2
 constexpr double kAttitudeCorrectionGain = 0.02; // complementary-filter blend per accel/mag sample
 constexpr double kMaxPlausibleDtSeconds = 0.5; // guards against a stale/garbage timestamp delta
+
+// Gyroscope bias estimation (ZARU: zero-angular-rate update). Same idea as
+// the accelerometer bias above, applied to the gyroscope: while the device
+// is confirmed stationary (reusing the same quiescence signal ZUPT uses),
+// true angular velocity is known to be zero, so any nonzero gyro reading in
+// that window is bias. Blended slowly (small gain, like the accel/mag
+// correction) rather than snapped, since a single sample is noisy.
+constexpr double kGyroBiasCorrectionGain = 0.01; // per stationary gyro sample
+
+// Accelerometer bias (state-augmented Kalman filter). Unlike ZUPT/PDR/GPS,
+// which each correct a *symptom* of accelerometer bias after the fact,
+// KalmanFilter9D tracks the bias itself as part of the jointly estimated
+// state, in the sensor's own body frame (see kalman_filter.h for why body,
+// not world, frame). Every correction above therefore also refines this
+// estimate, and the refined estimate keeps improving *future* predictions
+// even during a GPS gap, rather than each correction re-fighting the same
+// unmodeled bias from scratch.
+constexpr double kAccelBiasRandomWalkStdDev = 0.001; // m/s^2 per sqrt(second); bias is allowed to slowly wander
+constexpr double kInitialAccelBiasStdDev = 0.1; // m/s^2, 1-sigma; a plausible upper bound with zero prior information
 
 // Zero-velocity update (ZUPT) tuning. This detects the device being
 // stationary -- not a per-footfall stance phase, which is a foot-mounted-IMU
@@ -92,6 +115,22 @@ constexpr double kPdrSpeedMinStdDev = 0.2; // m/s, floor for slow/short steps
 // AttitudeEstimator::rotateYaw.
 constexpr double kMinGpsSpeedForHeadingCorrectionMps = 1.0; // below this, GPS course-over-ground is typically noisy
 constexpr double kGpsHeadingCorrectionGain = 0.3; // fraction of the discrepancy corrected per fix, not a full snap
+
+// GPS-anchored PDR step-length calibration. kWeinbergStepLengthConstant is
+// a population-average default; this scales it toward the actual user's
+// stride by comparing GPS-implied horizontal distance to PDR-implied
+// distance (using the swing factor accumulated since the last checkpoint,
+// unscaled -- see weinbergSwingFactor) over a large-enough walking window.
+// Requires both enough GPS-confirmed distance and enough accumulated steps
+// before trusting the comparison, since a short window is dominated by GPS
+// noise; only resets the checkpoint after actually calibrating, so a
+// too-small window just keeps accumulating instead of restarting.
+constexpr double kMinCalibrationWindowDistanceMeters = 20.0;
+constexpr double kMinCalibrationWindowStepSum = 15.0; // accumulated (unscaled) swing factor, not a step count
+constexpr double kMaxHorizontalAccuracyForStepCalibrationMeters = 20.0;
+constexpr double kStepLengthCalibrationGain = 0.3; // per qualifying window, not a full snap
+constexpr double kMinStepLengthScale = 0.5;
+constexpr double kMaxStepLengthScale = 2.0;
 
 int32_t sampleIntervalUs(const ASensor* sensor) {
     int32_t minDelay = ASensor_getMinDelay(sensor);
@@ -172,11 +211,42 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
         haveBaroCalibration_ = true;
     }
 
+    // GPS-anchored PDR step-length calibration: compare GPS-implied
+    // horizontal distance since the last checkpoint to what PDR would have
+    // implied over the same window at the current scale, and adjust the
+    // scale toward whatever ratio would have made them match. See the
+    // kMinCalibrationWindowDistanceMeters comment above for why a window
+    // has to qualify before this fires, and why the checkpoint only resets
+    // on success.
+    if (haveStepCalibrationCheckpoint_) {
+        double dx = local.east - stepCalibrationCheckpointPosition_[0];
+        double dy = local.north - stepCalibrationCheckpointPosition_[1];
+        double gpsDistanceMeters = std::sqrt(dx * dx + dy * dy);
+        double pdrDistanceAtCurrentScale =
+            accumulatedRawStepLength_ * kWeinbergStepLengthConstant * stepLengthScale_;
+
+        bool windowQualifies = horiz < kMaxHorizontalAccuracyForStepCalibrationMeters &&
+            gpsDistanceMeters >= kMinCalibrationWindowDistanceMeters &&
+            accumulatedRawStepLength_ >= kMinCalibrationWindowStepSum;
+        if (windowQualifies && pdrDistanceAtCurrentScale > 1e-6) {
+            double impliedScale = stepLengthScale_ * (gpsDistanceMeters / pdrDistanceAtCurrentScale);
+            double blended = stepLengthScale_ + kStepLengthCalibrationGain * (impliedScale - stepLengthScale_);
+            stepLengthScale_ = std::clamp(blended, kMinStepLengthScale, kMaxStepLengthScale);
+
+            stepCalibrationCheckpointPosition_ = {local.east, local.north, local.up};
+            accumulatedRawStepLength_ = 0.0;
+        }
+    } else {
+        stepCalibrationCheckpointPosition_ = {local.east, local.north, local.up};
+        haveStepCalibrationCheckpoint_ = true;
+    }
+
     if (!haveState_) {
-        Vector6 initialState{position[0], position[1], position[2], 0.0, 0.0, 0.0};
-        Matrix6 initialCovariance{};
+        Vector9 initialState{position[0], position[1], position[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        Matrix9 initialCovariance{};
         for (int i = 0; i < 3; ++i) initialCovariance[i][i] = positionStdDev[i] * positionStdDev[i];
         for (int i = 3; i < 6; ++i) initialCovariance[i][i] = 25.0; // 5 m/s 1-sigma, unknown initial velocity
+        for (int i = 6; i < 9; ++i) initialCovariance[i][i] = kInitialAccelBiasStdDev * kInitialAccelBiasStdDev;
         kalman_.reset(initialState, initialCovariance);
         haveState_ = true;
     } else {
@@ -228,7 +298,7 @@ EngineSnapshot SensorEngine::snapshot() const {
     if (!haveState_) return snap;
     snap.position = kalman_.position();
     snap.velocity = kalman_.velocity();
-    const Matrix6& p = kalman_.covariance();
+    const Matrix9& p = kalman_.covariance();
     snap.positionUncertaintyMeters = std::sqrt(std::max(0.0, p[0][0] + p[1][1] + p[2][2]));
     return snap;
 }
@@ -339,6 +409,13 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
     double stepWindowMaxVerticalAccel = 0.0;
     bool haveStepWindowSample = false;
 
+    // Set by the ACCELEROMETER case (which already computes stationary
+    // detection for ZUPT), read by the GYROSCOPE case to drive gyro bias
+    // estimation -- see AttitudeEstimator::updateGyroBias. Both cases run
+    // on this same thread, so no extra synchronization is needed beyond the
+    // mutex_ already held for the whole event-processing block.
+    bool isQuiescent = false;
+
     while (!stopRequested_.load()) {
         int ident = ALooper_pollOnce(1000 /* ms */, nullptr, nullptr, nullptr);
         if (ident < 0) continue; // timeout or transient error; loop back and check stopRequested_
@@ -359,6 +436,12 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                     }
                     if (dt > 0.0 && dt < kMaxPlausibleDtSeconds) {
                         attitude_.predict(gyroReading, dt);
+                    }
+                    // ZARU: the device is confirmed stationary, so true
+                    // angular velocity is known to be zero -- this reading
+                    // (raw, not bias-corrected) is itself a bias sample.
+                    if (isQuiescent) {
+                        attitude_.updateGyroBias(gyroReading, kGyroBiasCorrectionGain);
                     }
                     break;
                 }
@@ -386,7 +469,11 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                     if (haveState_ && haveStepWindowSample &&
                         stepDt >= kMinStepIntervalSeconds && stepDt <= kMaxStepIntervalSeconds) {
                         double swing = stepWindowMaxVerticalAccel - stepWindowMinVerticalAccel;
-                        double stepLength = weinbergStepLengthMeters(swing, kWeinbergStepLengthConstant);
+                        // Unscaled/unclamped "shape" of the swing, for the
+                        // GPS-anchored calibration bookkeeping in onGpsFix.
+                        double swingFactor = weinbergSwingFactor(swing);
+                        double stepLength =
+                            weinbergStepLengthMeters(swing, kWeinbergStepLengthConstant * stepLengthScale_);
                         double impliedSpeed = stepLength / stepDt;
 
                         Vector3 velocity = kalman_.velocity();
@@ -400,6 +487,8 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                             double speedStd = std::max(kPdrSpeedMinStdDev, impliedSpeed * kPdrSpeedRelativeStdDev);
                             kalman_.updateVelocity(pdrVelocity, {speedStd, speedStd, 50.0});
                         }
+
+                        accumulatedRawStepLength_ += swingFactor;
                     }
 
                     lastStepTimestampNs = event.timestamp;
@@ -423,7 +512,41 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                     if (haveMag) {
                         attitude_.correct(accelReading, latestMag, kAttitudeCorrectionGain);
                     }
+
+                    // Rolling |accel| variance / stationary detection: kept
+                    // independent of haveState_ (it never touches the Kalman
+                    // filter) so gyro bias calibration (ZARU, in the
+                    // GYROSCOPE case) can start working immediately, rather
+                    // than waiting on the first GPS fix the way ZUPT itself
+                    // has to.
+                    double magnitude = norm(accelReading);
+                    double varianceDt = lastVarianceTimestampNs == 0
+                        ? 0.0
+                        : static_cast<double>(event.timestamp - lastVarianceTimestampNs) / 1e9;
+                    lastVarianceTimestampNs = event.timestamp;
+                    if (varianceDt > 0.0 && varianceDt < kMaxPlausibleDtSeconds) {
+                        double alpha = 1.0 - std::exp(-varianceDt / kVarianceTimeConstantSeconds);
+                        accelMagnitudeMean += alpha * (magnitude - accelMagnitudeMean);
+                        accelMagnitudeMeanSq += alpha * (magnitude * magnitude - accelMagnitudeMeanSq);
+                    }
+                    double variance = std::max(0.0, accelMagnitudeMeanSq - accelMagnitudeMean * accelMagnitudeMean);
+
+                    if (variance < kStationaryVarianceThreshold) {
+                        if (belowVarianceThresholdSinceNs == 0) belowVarianceThresholdSinceNs = event.timestamp;
+                    } else {
+                        belowVarianceThresholdSinceNs = 0;
+                    }
+
+                    bool quiescentLongEnough = belowVarianceThresholdSinceNs != 0 &&
+                        static_cast<double>(event.timestamp - belowVarianceThresholdSinceNs) / 1e9 >=
+                            kStationaryMinDurationSeconds;
+                    isQuiescent = quiescentLongEnough; // read by the GYROSCOPE case for ZARU
+
                     if (haveState_) {
+                        // Only for the PDR window below: kalman_.predict() now
+                        // does its own rotation/gravity-removal internally,
+                        // using its own bias estimate, subtracted before
+                        // rotating -- see kalman_filter.h.
                         Vector3 worldAccel = attitude_.rotateToWorld(accelReading);
                         worldAccel[2] -= kGravityMetersPerSecondSquared;
 
@@ -448,33 +571,10 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                                 "accelerometer", dt, accelNominalIntervalSeconds, event.timestamp, lastGapWarningNs);
                         }
                         if (dt > 0.0 && dt < kMaxPlausibleDtSeconds) {
-                            kalman_.predict(worldAccel, dt, kAccelNoiseStdDev);
+                            kalman_.predict(accelReading, attitude_.rotationBodyToWorld(), dt, kAccelNoiseStdDev,
+                                             kAccelBiasRandomWalkStdDev, kGravityMetersPerSecondSquared);
                         }
 
-                        // Update the rolling |accel| variance estimate and, if it's
-                        // stayed low long enough with no recent step, apply a
-                        // zero-velocity pseudo-measurement.
-                        double magnitude = norm(accelReading);
-                        double varianceDt = lastVarianceTimestampNs == 0
-                            ? 0.0
-                            : static_cast<double>(event.timestamp - lastVarianceTimestampNs) / 1e9;
-                        lastVarianceTimestampNs = event.timestamp;
-                        if (varianceDt > 0.0 && varianceDt < kMaxPlausibleDtSeconds) {
-                            double alpha = 1.0 - std::exp(-varianceDt / kVarianceTimeConstantSeconds);
-                            accelMagnitudeMean += alpha * (magnitude - accelMagnitudeMean);
-                            accelMagnitudeMeanSq += alpha * (magnitude * magnitude - accelMagnitudeMeanSq);
-                        }
-                        double variance = std::max(0.0, accelMagnitudeMeanSq - accelMagnitudeMean * accelMagnitudeMean);
-
-                        if (variance < kStationaryVarianceThreshold) {
-                            if (belowVarianceThresholdSinceNs == 0) belowVarianceThresholdSinceNs = event.timestamp;
-                        } else {
-                            belowVarianceThresholdSinceNs = 0;
-                        }
-
-                        bool quiescentLongEnough = belowVarianceThresholdSinceNs != 0 &&
-                            static_cast<double>(event.timestamp - belowVarianceThresholdSinceNs) / 1e9 >=
-                                kStationaryMinDurationSeconds;
                         bool recentStep = lastStepTimestampNs != 0 &&
                             static_cast<double>(event.timestamp - lastStepTimestampNs) / 1e9 <
                                 kStationaryMinDurationSeconds;

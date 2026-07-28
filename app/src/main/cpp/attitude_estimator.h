@@ -10,12 +10,33 @@ namespace androidfilter {
 // (slow, absolute but noisy). Used to rotate body-frame accelerometer
 // readings into the world frame and strip gravity before they drive the
 // position Kalman filter.
+//
+// Also tracks its own gyroscope bias estimate, subtracted internally
+// before every integration: while the device is confirmed stationary (see
+// updateGyroBias), the true angular velocity is known to be zero, so any
+// nonzero reading in that window *is* bias. This matters most precisely
+// when the accel+mag correction itself is untrustworthy -- a sustained
+// environmental magnetic disturbance that still passes the plausibility
+// gate, or a long indoor stretch before hard-iron calibration has
+// converged -- since gyro bias would otherwise be the only remaining
+// unchecked drift source for heading.
 class AttitudeEstimator {
 public:
     AttitudeEstimator();
 
     // Integrates the gyroscope reading (rad/s, body frame) over dtSeconds.
+    // Internally subtracts the current gyro bias estimate first.
     void predict(const Vector3& gyroRadPerSec, double dtSeconds);
+
+    // Nudges the gyro bias estimate toward `gyroReadingWhileStationary`.
+    // Call only when the device is confirmed stationary by some independent
+    // signal (e.g. the accelerometer-magnitude quiescence detector already
+    // used for ZUPT) -- true angular velocity is then known to be zero, so
+    // whatever this reading is *is* bias. Blended via `gain`, not snapped,
+    // to reject brief false-stationary detections or noise spikes.
+    void updateGyroBias(const Vector3& gyroReadingWhileStationary, double gain);
+
+    Vector3 gyroBias() const { return gyroBias_; }
 
     // Nudges the integrated orientation toward the absolute reference frame
     // derived from gravity + magnetic field. `gain` in (0,1] sets the
@@ -53,6 +74,7 @@ private:
     // Rows are the world-frame East/North/Up axes, each expressed in body
     // coordinates; rotateToWorld(v) = r_ * v.
     Matrix3 r_;
+    Vector3 gyroBias_{0.0, 0.0, 0.0};
 };
 
 } // namespace androidfilter

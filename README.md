@@ -38,10 +38,25 @@ so it runs on any Android 8.0+ (API 26+) device.
 3D position and velocity (dead reckoning), in a local East-North-Up (ENU)
 frame, meters and m/s:
 
-- **Prediction**: accelerometer readings, rotated from the phone's body
-  frame into the world frame by a gyro+accel+mag attitude estimate and
-  gravity-compensated, drive a 6-state constant-acceleration Kalman filter
-  (`kalman_filter.cpp`) at IMU rate (up to the device's max sensor rate).
+- **Prediction**: a 9-state constant-acceleration Kalman filter
+  (`KalmanFilter9D`, `kalman_filter.cpp`) tracks position, velocity, *and*
+  an accelerometer bias estimate, at IMU rate (up to the device's max
+  sensor rate). `predict()` takes the raw, un-rotated accelerometer reading
+  plus the attitude estimate's current rotation matrix, and internally
+  subtracts its own bias estimate *before* rotating to world frame and
+  removing gravity -- bias lives in the sensor's own body frame (where it's
+  physically real and stays constant as the device rotates), not world
+  frame.
+- **Accelerometer bias estimation**: every other correction below (ZUPT,
+  PDR, GPS position/velocity) is, underneath, a symptom fix -- it corrects
+  the position/velocity error bias caused, without addressing the bias
+  itself. Because bias is now part of the *jointly estimated* state, those
+  same corrections also refine the bias estimate through their shared
+  covariance, so each one leaves *future* predictions better rather than
+  just patching the current one. This is the standard fix for the
+  "unbounded quadratic position error while moving without GPS" problem:
+  it doesn't eliminate the error, but it shrinks the effective bias driving
+  it, session over session.
 - **Correction**: GPS fixes (position, and speed+bearing when available)
   pull the estimate back toward ground truth at whatever rate the GPS
   provider delivers (typically ~1 Hz). The *first* fix anchors the local ENU
@@ -73,10 +88,15 @@ frame, meters and m/s:
   velocity vector to the step-implied speed, and skips entirely while
   current speed is too low (< 0.2 m/s) for its direction to mean anything.
   This turns the unbounded quadratic-in-time error of pure double
-  integration into something closer to linear-in-distance-walked, at the
-  cost of using an uncalibrated, population-average step-length constant
-  (`kWeinbergStepLengthConstant = 0.5`) rather than one tuned to the actual
-  user's stride.
+  integration into something closer to linear-in-distance-walked. The
+  population-average step-length constant (`kWeinbergStepLengthConstant =
+  0.5`) is refined toward the actual user's stride opportunistically: over
+  any GPS-confirmed walking window of at least 20m (and enough accumulated
+  steps to not be noise-dominated), `SensorEngine::onGpsFix` compares
+  GPS-implied distance to what PDR implied over the same window and
+  adjusts a bounded scale multiplier toward whatever ratio would have made
+  them match -- the same re-anchoring pattern as the barometer and yaw,
+  applied to stride length.
 - **Barometer (where present)**: pressure readings give a precise *relative*
   altitude -- a decent MEMS barometer resolves well under a meter of change
   -- but their absolute value drifts with local weather (a passing pressure
@@ -120,6 +140,20 @@ frame, meters and m/s:
   just stays near zero (safe, not useful). It doesn't touch environmental
   disturbances (a building's steel frame) or soft-iron distortion (would
   need a full ellipsoid fit) -- only the device's own offset.
+- **Gyroscope bias estimation (ZARU)**: the same root-cause idea as
+  accelerometer bias, applied to heading specifically. While the device is
+  confirmed stationary (reusing the accelerometer-magnitude quiescence
+  detector ZUPT already computes -- and, unlike ZUPT, running from app
+  start rather than waiting on the first GPS fix, since it doesn't touch
+  the Kalman filter at all), true angular velocity is known to be zero, so
+  any nonzero gyroscope reading in that window *is* bias.
+  `AttitudeEstimator::updateGyroBias` blends it into a running estimate,
+  subtracted from every future integration. This matters most precisely
+  when the accel+mag correction is itself untrustworthy -- a sustained
+  environmental disturbance that still passes the magnitude gate, or a
+  long indoor stretch before hard-iron calibration has converged -- since
+  gyro bias would otherwise be the one remaining unchecked heading drift
+  source in exactly that situation.
 
 Attitude (`attitude_estimator.cpp`) is, by default, a direction-cosine-matrix
 complementary filter: the gyroscope is integrated for fast response,
@@ -208,18 +242,25 @@ flat-earth approximation good for the few-kilometer spans typical of a
 walk/run, not long-range navigation; with the default `kComplementaryFilter`
 attitude source, hard-iron calibration only corrects the device's own fixed
 magnetic offset, not soft-iron distortion or environmental/external
-disturbances (a building's steel frame), and only converges at all if the
-phone rotates through some variety of orientations during the session (this
-is specifically what `kPlatformRotationVector` generally handles better,
-see above); GPS-bearing yaw recalibration only runs while GPS is actually
-available and moving fast enough (>= 1 m/s) for course-over-ground to be
-meaningful, so it can't help *during* a GPS gap, only leave heading
-better-calibrated going into one; and indoors/without GPS, position
-accuracy while actually moving rests on PDR's step-length model and
-whatever heading calibration was last achieved -- ZUPT (stopped) and PDR
-(walking/running) between them bound *speed* fairly well through a gap, but
-a heading bias from an environmental disturbance or un-converged hard-iron
-estimate that develops or persists entirely within a single GPS-less
+disturbances (a building's steel frame -- gyro bias estimation helps here
+too, but only to the extent the gyro's own bias, not the magnetometer's
+wrong-but-plausible reading, is the limiting factor), and only converges at
+all if the phone rotates through some variety of orientations during the
+session (this is specifically what `kPlatformRotationVector` generally
+handles better, see above); GPS-bearing yaw recalibration only runs while
+GPS is actually available and moving fast enough (>= 1 m/s) for
+course-over-ground to be meaningful, so it can't help *during* a GPS gap,
+only leave heading better-calibrated going into one; the accelerometer- and
+gyroscope-bias process-noise/initial-uncertainty constants
+(`kAccelBiasRandomWalkStdDev`, `kInitialAccelBiasStdDev`,
+`kGyroBiasCorrectionGain`) are reasonable-default estimates, not measured
+against real phone-grade IMUs; and indoors/without GPS, position accuracy
+while actually moving rests on PDR's step-length model and whatever bias/
+heading calibration was last achieved -- ZUPT (stopped) and PDR
+(walking/running) between them bound *speed* fairly well through a gap, and
+accelerometer bias estimation shrinks the error those corrections are
+fighting in the first place, but a heading bias from an environmental
+disturbance that develops or persists entirely within a single GPS-less
 stretch (e.g. walking indoors from the start) will still steer the
 dead-reckoned path consistently wrong even though its pace stays about
 right.
@@ -321,9 +362,9 @@ g++ -std=c++17 -O2 -Wall -Wextra \
 
 ```
 app/src/main/cpp/
-  linear_algebra.h        small Vector3/Matrix3/Vector6/Matrix6 math, header-only
-  kalman_filter.{h,cpp}   6-state constant-acceleration position/velocity filter
-  attitude_estimator.{h,cpp}  gyro+accel+mag complementary filter (DCM-based)
+  linear_algebra.h        small Vector3/Matrix3/Vector9/Matrix9 math, header-only
+  kalman_filter.{h,cpp}   9-state position/velocity/accelerometer-bias filter
+  attitude_estimator.{h,cpp}  gyro+accel+mag complementary filter (DCM-based), gyro bias
   geo_utils.{h,cpp}       lat/lon <-> local ENU meters, barometric pressure <-> altitude
   pdr_utils.{h,cpp}       Weinberg step-length model for step-based dead reckoning
   magnetometer_calibrator.{h,cpp}  opportunistic hard-iron magnetometer calibration

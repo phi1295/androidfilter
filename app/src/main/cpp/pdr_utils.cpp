@@ -11,9 +11,13 @@ constexpr double kMinStepLengthMeters = 0.2;
 constexpr double kMaxStepLengthMeters = 2.0;
 } // namespace
 
-double weinbergStepLengthMeters(double verticalAccelSwingMetersPerSecondSquared, double kConstant) {
+double weinbergSwingFactor(double verticalAccelSwingMetersPerSecondSquared) {
     double swingG = std::max(0.0, verticalAccelSwingMetersPerSecondSquared) / kGravityMetersPerSecondSquared;
-    double stepLength = kConstant * std::pow(swingG, 0.25);
+    return std::pow(swingG, 0.25);
+}
+
+double weinbergStepLengthMeters(double verticalAccelSwingMetersPerSecondSquared, double kConstant) {
+    double stepLength = kConstant * weinbergSwingFactor(verticalAccelSwingMetersPerSecondSquared);
     return std::clamp(stepLength, kMinStepLengthMeters, kMaxStepLengthMeters);
 }
 

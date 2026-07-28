@@ -6,9 +6,9 @@
 namespace androidfilter {
 
 using Vector3 = std::array<double, 3>;
-using Vector6 = std::array<double, 6>;
+using Vector9 = std::array<double, 9>;
 using Matrix3 = std::array<std::array<double, 3>, 3>;
-using Matrix6 = std::array<std::array<double, 6>, 6>;
+using Matrix9 = std::array<std::array<double, 9>, 9>;
 
 inline Vector3 operator+(const Vector3& a, const Vector3& b) {
     return {a[0] + b[0], a[1] + b[1], a[2] + b[2]};

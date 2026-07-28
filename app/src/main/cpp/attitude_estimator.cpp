@@ -22,16 +22,22 @@ AttitudeEstimator::AttitudeEstimator() : r_(identity3()) {}
 void AttitudeEstimator::predict(const Vector3& gyroRadPerSec, double dtSeconds) {
     if (dtSeconds <= 0.0) return;
 
+    Vector3 correctedGyro = gyroRadPerSec - gyroBias_;
+
     // First-order integration of the rigid-body kinematics equation
     // dR/dt = R * skew(omega_body), then re-orthonormalize since the
     // linearization drifts away from a true rotation matrix over time.
     Matrix3 skew{{
-        {0.0, -gyroRadPerSec[2], gyroRadPerSec[1]},
-        {gyroRadPerSec[2], 0.0, -gyroRadPerSec[0]},
-        {-gyroRadPerSec[1], gyroRadPerSec[0], 0.0}
+        {0.0, -correctedGyro[2], correctedGyro[1]},
+        {correctedGyro[2], 0.0, -correctedGyro[0]},
+        {-correctedGyro[1], correctedGyro[0], 0.0}
     }};
     Matrix3 delta = scale(dtSeconds, multiply(r_, skew));
     r_ = orthonormalizeRows(add(r_, delta));
+}
+
+void AttitudeEstimator::updateGyroBias(const Vector3& gyroReadingWhileStationary, double gain) {
+    gyroBias_ = gyroBias_ + gain * (gyroReadingWhileStationary - gyroBias_);
 }
 
 void AttitudeEstimator::correct(const Vector3& accelBody, const Vector3& magBody, double gain) {

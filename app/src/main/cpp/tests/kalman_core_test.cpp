@@ -27,15 +27,17 @@ void expectNear(double actual, double expected, double tolerance, const char* wh
 }
 
 void testStationaryFilterStaysNearZero() {
-    androidfilter::KalmanFilter6D kf;
-    androidfilter::Vector6 initState{};
-    androidfilter::Matrix6 initCov{};
-    for (int i = 0; i < 6; ++i) initCov[i][i] = 1.0;
+    androidfilter::KalmanFilter9D kf;
+    androidfilter::Vector9 initState{};
+    androidfilter::Matrix9 initCov{};
+    for (int i = 0; i < 9; ++i) initCov[i][i] = 1.0;
     kf.reset(initState, initCov);
 
-    // 5 seconds of pure sensor noise (zero mean acceleration), 100 Hz.
+    androidfilter::Matrix3 identity = androidfilter::identity3();
+    // 5 seconds of pure sensor noise, 100 Hz: a stationary phone (identity
+    // attitude) reads gravity straight up and nothing else, zero bias.
     for (int i = 0; i < 500; ++i) {
-        kf.predict({0.0, 0.0, 0.0}, 0.01, 0.35);
+        kf.predict({0.0, 0.0, 9.80665}, identity, 0.01, 0.35, 0.001, 9.80665);
     }
 
     auto p = kf.position();
@@ -52,16 +54,18 @@ void testStationaryFilterStaysNearZero() {
 }
 
 void testConstantVelocityIntegratesCorrectly() {
-    androidfilter::KalmanFilter6D kf;
-    androidfilter::Vector6 initState{0, 0, 0, 2.0, 0.0, 0.0}; // 2 m/s east
-    androidfilter::Matrix6 initCov{};
-    for (int i = 0; i < 6; ++i) initCov[i][i] = 0.01;
+    androidfilter::KalmanFilter9D kf;
+    androidfilter::Vector9 initState{0, 0, 0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0}; // 2 m/s east
+    androidfilter::Matrix9 initCov{};
+    for (int i = 0; i < 9; ++i) initCov[i][i] = 0.01;
     kf.reset(initState, initCov);
 
+    androidfilter::Matrix3 identity = androidfilter::identity3();
     double dt = 0.01;
     int steps = 1000; // 10 seconds
     for (int i = 0; i < steps; ++i) {
-        kf.predict({0.0, 0.0, 0.0}, dt, 0.0); // zero process noise: exact integration check
+        // Zero net acceleration beyond gravity, zero noise: exact integration check.
+        kf.predict({0.0, 0.0, 9.80665}, identity, dt, 0.0, 0.0, 9.80665);
     }
 
     auto p = kf.position();
@@ -70,17 +74,18 @@ void testConstantVelocityIntegratesCorrectly() {
 }
 
 void testConstantAccelerationMatchesKinematics() {
-    androidfilter::KalmanFilter6D kf;
-    androidfilter::Vector6 initState{};
-    androidfilter::Matrix6 initCov{};
-    for (int i = 0; i < 6; ++i) initCov[i][i] = 0.01;
+    androidfilter::KalmanFilter9D kf;
+    androidfilter::Vector9 initState{};
+    androidfilter::Matrix9 initCov{};
+    for (int i = 0; i < 9; ++i) initCov[i][i] = 0.01;
     kf.reset(initState, initCov);
 
+    androidfilter::Matrix3 identity = androidfilter::identity3();
     double dt = 0.001;
     int steps = 2000; // 2 seconds
     double a = 1.5; // m/s^2, north
     for (int i = 0; i < steps; ++i) {
-        kf.predict({0.0, a, 0.0}, dt, 0.0);
+        kf.predict({0.0, a, 9.80665}, identity, dt, 0.0, 0.0, 9.80665);
     }
 
     double t = dt * steps;
@@ -93,16 +98,78 @@ void testConstantAccelerationMatchesKinematics() {
     expectNear(v[1], expectedVel, expectedVel * 0.01, "constant-accel velocity (north)");
 }
 
+void testAccelBiasIsEstimatedFromRepeatedZuptCorrections() {
+    // Simulates several "walk a bit, then stop" cycles with a constant,
+    // unmodeled accelerometer bias (0.05 m/s^2 north) baked into every raw
+    // reading. Each cycle's ZUPT-style {0,0,0} velocity correction (exactly
+    // what SensorEngine applies when it detects the device has stopped)
+    // has to explain away the velocity error that bias caused -- and since
+    // bias shares covariance with velocity through F, some of that
+    // explanation should land on the bias estimate itself, not just be
+    // re-corrected from scratch every cycle.
+    androidfilter::KalmanFilter9D kf;
+    androidfilter::Vector9 initState{}; // starts believing bias is zero (wrong)
+    androidfilter::Matrix9 initCov{};
+    for (int i = 0; i < 6; ++i) initCov[i][i] = 1.0;
+    for (int i = 6; i < 9; ++i) initCov[i][i] = 0.01;
+    kf.reset(initState, initCov);
+
+    androidfilter::Matrix3 identity = androidfilter::identity3();
+    const double trueBiasNorth = 0.05;
+    const double dt = 0.01;
+    for (int cycle = 0; cycle < 30; ++cycle) {
+        for (int i = 0; i < 100; ++i) { // 1 second of "walking" per cycle
+            kf.predict({0.0, trueBiasNorth, 9.80665}, identity, dt, 0.05, 0.01, 9.80665);
+        }
+        kf.updateVelocity({0.0, 0.0, 0.0}, {0.08, 0.08, 0.08}); // ZUPT: confirmed stopped
+    }
+
+    auto bias = kf.accelBiasBody();
+    expectNear(bias[1], trueBiasNorth, 0.02, "accelerometer bias estimate converges toward true bias");
+}
+
+void testKnownAccelBiasEliminatesDriftThatWouldOtherwiseAccumulate() {
+    // Demonstrates the actual point of bias estimation: once the bias is
+    // known (as if learned from earlier corrections), predict() shows no
+    // drift from it at all, versus the quadratic drift an unaware filter
+    // still shows -- because bias subtraction happens before rotation, in
+    // the state transition itself, not as an after-the-fact correction.
+    androidfilter::Matrix3 identity = androidfilter::identity3();
+    const double trueBiasNorth = 0.05;
+    const double dt = 0.01;
+    const int steps = 500; // 5 seconds
+
+    androidfilter::KalmanFilter9D unaware;
+    androidfilter::Vector9 zeroState{};
+    androidfilter::Matrix9 tightCov{};
+    for (int i = 0; i < 9; ++i) tightCov[i][i] = 1e-6;
+    unaware.reset(zeroState, tightCov);
+    for (int i = 0; i < steps; ++i) {
+        unaware.predict({0.0, trueBiasNorth, 9.80665}, identity, dt, 0.05, 0.0, 9.80665);
+    }
+
+    androidfilter::KalmanFilter9D aware;
+    androidfilter::Vector9 biasedState{0, 0, 0, 0, 0, 0, 0.0, trueBiasNorth, 0.0};
+    aware.reset(biasedState, tightCov);
+    for (int i = 0; i < steps; ++i) {
+        aware.predict({0.0, trueBiasNorth, 9.80665}, identity, dt, 0.05, 0.0, 9.80665);
+    }
+
+    double t = dt * steps;
+    expectNear(unaware.position()[1], 0.5 * trueBiasNorth * t * t, 0.01, "unaware filter drifts per unmodeled bias");
+    expectNear(aware.position()[1], 0.0, 1e-4, "bias-aware filter shows no drift from a known bias");
+}
+
 void testRepeatedVelocityUpdatesConvergeTowardZero() {
     // Mirrors what SensorEngine's stationary zero-velocity update (ZUPT) does:
     // repeated {0,0,0} velocity pseudo-measurements should pull an existing
     // velocity estimate down toward zero without a single update slamming it
     // there (each individual updateVelocity() call uses a fairly tight but
     // non-zero measurement std dev, same as kZuptVelocityStdDev).
-    androidfilter::KalmanFilter6D kf;
-    androidfilter::Vector6 initState{0, 0, 0, 1.5, -0.8, 0.0};
-    androidfilter::Matrix6 initCov{};
-    for (int i = 0; i < 6; ++i) initCov[i][i] = 4.0; // fairly uncertain velocity
+    androidfilter::KalmanFilter9D kf;
+    androidfilter::Vector9 initState{0, 0, 0, 1.5, -0.8, 0.0, 0.0, 0.0, 0.0};
+    androidfilter::Matrix9 initCov{};
+    for (int i = 0; i < 9; ++i) initCov[i][i] = 4.0; // fairly uncertain velocity
     kf.reset(initState, initCov);
 
     androidfilter::Vector3 zuptStdDev{0.08, 0.08, 0.08};
@@ -122,10 +189,10 @@ void testRepeatedVelocityUpdatesConvergeTowardZero() {
 }
 
 void testPositionUpdatePullsEstimateTowardMeasurement() {
-    androidfilter::KalmanFilter6D kf;
-    androidfilter::Vector6 initState{}; // at origin
-    androidfilter::Matrix6 initCov{};
-    for (int i = 0; i < 6; ++i) initCov[i][i] = 100.0; // very uncertain
+    androidfilter::KalmanFilter9D kf;
+    androidfilter::Vector9 initState{}; // at origin
+    androidfilter::Matrix9 initCov{};
+    for (int i = 0; i < 9; ++i) initCov[i][i] = 100.0; // very uncertain
     kf.reset(initState, initCov);
 
     // A tight GPS fix says we're actually 50m east.
@@ -293,6 +360,42 @@ void testAttitudeCorrectRejectsImplausibleMagneticMagnitude() {
     }
 }
 
+void testUpdateGyroBiasConvergesTowardKnownBias() {
+    androidfilter::AttitudeEstimator attitude;
+    androidfilter::Vector3 trueBias{0.01, -0.02, 0.005}; // rad/s
+
+    for (int i = 0; i < 200; ++i) {
+        attitude.updateGyroBias(trueBias, 0.05);
+    }
+
+    auto bias = attitude.gyroBias();
+    expectNear(bias[0], trueBias[0], 1e-4, "gyro bias converges (x)");
+    expectNear(bias[1], trueBias[1], 1e-4, "gyro bias converges (y)");
+    expectNear(bias[2], trueBias[2], 1e-4, "gyro bias converges (z)");
+}
+
+void testPredictSubtractsLearnedGyroBias() {
+    androidfilter::AttitudeEstimator attitude;
+    androidfilter::Vector3 trueBias{0.0, 0.0, 0.1}; // rad/s, yaw-axis bias
+
+    // Learn the bias first, as if from a confirmed-stationary window.
+    for (int i = 0; i < 500; ++i) {
+        attitude.updateGyroBias(trueBias, 0.05);
+    }
+
+    // Feeding exactly the (now-known) bias as the "gyro reading" should
+    // integrate to no net rotation, since predict() subtracts the bias
+    // estimate before integrating.
+    for (int i = 0; i < 100; ++i) {
+        attitude.predict(trueBias, 0.01);
+    }
+
+    auto world = attitude.rotateToWorld({1.0, 0.0, 0.0});
+    expectNear(world[0], 1.0, 1e-6, "learned-bias gyro reading causes no rotation (east)");
+    expectNear(world[1], 0.0, 1e-6, "learned-bias gyro reading causes no rotation (north)");
+    expectNear(world[2], 0.0, 1e-6, "learned-bias gyro reading causes no rotation (up)");
+}
+
 void testMagnetometerCalibratorConvergesToKnownBias() {
     androidfilter::MagnetometerCalibrator calibrator;
 
@@ -388,10 +491,10 @@ void testPressureAltitudeRoundTripsThroughTheSameFormula() {
 }
 
 void testUpdateAltitudeConvergesTowardMeasurement() {
-    androidfilter::KalmanFilter6D kf;
-    androidfilter::Vector6 initState{}; // altitude (index 2) starts at 0
-    androidfilter::Matrix6 initCov{};
-    for (int i = 0; i < 6; ++i) initCov[i][i] = 100.0; // very uncertain
+    androidfilter::KalmanFilter9D kf;
+    androidfilter::Vector9 initState{}; // altitude (index 2) starts at 0
+    androidfilter::Matrix9 initCov{};
+    for (int i = 0; i < 9; ++i) initCov[i][i] = 100.0; // very uncertain
     kf.reset(initState, initCov);
 
     kf.updateAltitude(25.0, 0.5); // tight barometer-derived measurement
@@ -401,6 +504,13 @@ void testUpdateAltitudeConvergesTowardMeasurement() {
     // Only the Up axis should move; East/North are unrelated states.
     expectNear(p[0], 0.0, 1e-9, "altitude update leaves east untouched");
     expectNear(p[1], 0.0, 1e-9, "altitude update leaves north untouched");
+}
+
+void testWeinbergSwingFactorMatchesFormula() {
+    expectNear(androidfilter::weinbergSwingFactor(9.80665), 1.0, 1e-9, "swing factor at 1g swing");
+    expectNear(androidfilter::weinbergSwingFactor(9.80665 * 16.0), 2.0, 1e-9, "swing factor at 16g swing");
+    expectNear(androidfilter::weinbergSwingFactor(0.0), 0.0, 1e-9, "swing factor at zero swing");
+    expectNear(androidfilter::weinbergSwingFactor(-5.0), 0.0, 1e-9, "swing factor floors negative input at zero");
 }
 
 void testWeinbergStepLengthMatchesFormulaWithinRange() {
@@ -432,6 +542,8 @@ int main() {
     testStationaryFilterStaysNearZero();
     testConstantVelocityIntegratesCorrectly();
     testConstantAccelerationMatchesKinematics();
+    testAccelBiasIsEstimatedFromRepeatedZuptCorrections();
+    testKnownAccelBiasEliminatesDriftThatWouldOtherwiseAccumulate();
     testRepeatedVelocityUpdatesConvergeTowardZero();
     testPositionUpdatePullsEstimateTowardMeasurement();
     testAttitudeStaysIdentityWhenAlignedWithWorld();
@@ -442,6 +554,8 @@ int main() {
     testRotateYawRotatesHeadingByGivenAngle();
     testRotateYawPreservesVerticalComponent();
     testAttitudeCorrectRejectsImplausibleMagneticMagnitude();
+    testUpdateGyroBiasConvergesTowardKnownBias();
+    testPredictSubtractsLearnedGyroBias();
     testMagnetometerCalibratorConvergesToKnownBias();
     testMagnetometerCalibratorIgnoresImplausibleOutlier();
     testMagnetometerCalibratorApplySubtractsBias();
@@ -450,6 +564,7 @@ int main() {
     testPressureAltitudeIsZeroAtStandardSeaLevel();
     testPressureAltitudeRoundTripsThroughTheSameFormula();
     testUpdateAltitudeConvergesTowardMeasurement();
+    testWeinbergSwingFactorMatchesFormula();
     testWeinbergStepLengthMatchesFormulaWithinRange();
     testWeinbergStepLengthClampsToFloorForTinySwing();
     testWeinbergStepLengthClampsToCeilingForHugeSwing();
