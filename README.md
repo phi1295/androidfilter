@@ -265,6 +265,35 @@ stretch (e.g. walking indoors from the start) will still steer the
 dead-reckoned path consistently wrong even though its pace stays about
 right.
 
+## Running persistently, across reboots
+
+Tracking is meant to behave like an always-on system service rather than
+something tied to `MainActivity` being open: `TrackingPreferences`
+(`TrackingPreferences.kt`) persists a single on/off flag that `MainActivity`
+sets on the Start/Stop buttons, and `BootReceiver` (`BootReceiver.kt`) reads
+it on `BOOT_COMPLETED` (also `MY_PACKAGE_REPLACED`, so an app update doesn't
+silently leave tracking off) to restart `DeadReckoningService` without ever
+needing `MainActivity` to be opened. `MainActivity.onCreate` checks the same
+flag and re-binds (starting the service too, if it somehow isn't already
+running) so the UI reflects reality whether *it* or `BootReceiver` was
+responsible for the service currently running.
+
+This only auto-resumes what the user last chose -- a fresh install stays off
+until the first manual Start (`ACCESS_FINE_LOCATION` has to be granted
+through that flow anyway), and explicitly stopping clears the flag so a
+later reboot won't bring it back until Start is tapped again. If location
+permission has been revoked since the flag was last set to on,
+`BootReceiver` silently does nothing (a background receiver has no UI to
+re-request a permission from); open the app and tap Start again in that
+case. Pair this with the battery-optimization exemption above for the
+closest this app gets to genuine "runs unattended in the background
+indefinitely" behavior without root: it's still an ordinary app process
+(subject to the OS killing it under memory pressure, `START_STICKY`
+restarting it, and so on), not a real system service registered with
+`protectionLevel="signature|privileged"` -- that requires either the
+platform signing key or root access to self-grant it, and is a separate,
+deliberately deferred path from this one.
+
 ## Using it from another app
 
 `DeadReckoningService` is exported and pushes live updates to any bound
@@ -399,6 +428,8 @@ app/src/main/java/com/androidfilter/app/
   NativeEngine.kt             JNI facade
   LocationBridge.kt           wraps LocationManager, feeds GPS fixes to native code
   DeadReckoningService.kt     foreground service; owns the native engine; AIDL server
+  BootReceiver.kt             restarts tracking after reboot/update if it was left on
+  TrackingPreferences.kt      persists the user's on/off intent for BootReceiver
   MainActivity.kt             demo UI; binds to the service like any external client would
   MapActivity.kt              OSMDroid test map; plots live lat/lon from the service
   PositionUpdate.kt           Parcelable filter snapshot, shared across the AIDL boundary

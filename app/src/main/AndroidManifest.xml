@@ -18,6 +18,10 @@
          apps like this one qualify), so keep the user-facing button rather than
          requesting the exemption automatically on launch. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- Lets BootReceiver restart tracking after a reboot when the user had
+         it on, so the service behaves like a persistent system service
+         instead of requiring MainActivity to be opened every time. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <uses-feature android:name="android.hardware.sensor.accelerometer" android:required="true" />
     <uses-feature android:name="android.hardware.sensor.gyroscope" android:required="true" />
@@ -71,6 +75,19 @@
                 <action android:name="com.androidfilter.app.action.BIND_DEAD_RECKONING" />
             </intent-filter>
         </service>
+
+        <!-- System-only broadcasts (BOOT_COMPLETED is protected by the
+             RECEIVE_BOOT_COMPLETED permission on the sender side, and
+             MY_PACKAGE_REPLACED can only originate from the OS), so this is
+             exported without giving any other app a way to trigger it. -->
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
     </application>
 

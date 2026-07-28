@@ -92,6 +92,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         applySustainedPerformanceMode()
+
+        // Reflects the persisted on/off intent (see TrackingPreferences) --
+        // covers both "BootReceiver already started it, just bind and show
+        // it as running" and "somehow it's not actually running, start it"
+        // with the same idempotent path requestPermissionsAndStart already
+        // uses for the Start button.
+        if (TrackingPreferences.isEnabled(this)) {
+            requestPermissionsAndStart()
+        }
     }
 
     override fun onDestroy() {
@@ -119,6 +128,7 @@ class MainActivity : AppCompatActivity() {
         ContextCompat.startForegroundService(this, intent)
         bindService(intent, connection, Context.BIND_AUTO_CREATE)
         statusText.setText(R.string.status_tracking)
+        TrackingPreferences.setEnabled(this, true)
     }
 
     private fun stopTracking() {
@@ -126,6 +136,7 @@ class MainActivity : AppCompatActivity() {
         stopService(Intent(this, DeadReckoningService::class.java))
         statusText.setText(R.string.status_stopped)
         positionText.text = ""
+        TrackingPreferences.setEnabled(this, false)
     }
 
     private fun unbindIfNeeded() {
