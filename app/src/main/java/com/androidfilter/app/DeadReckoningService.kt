@@ -165,15 +165,10 @@ class DeadReckoningService : Service() {
         /** Optional int extra (an [NativeEngine.AttitudeSource.nativeValue]) on the start Intent. */
         const val EXTRA_ATTITUDE_SOURCE = "com.androidfilter.app.extra.ATTITUDE_SOURCE"
 
-        // The app's default when no EXTRA_ATTITUDE_SOURCE is supplied.
-        // PLATFORM_ROTATION_VECTOR's calibration persists across the phone's
-        // whole usage history rather than needing this session's motion to
-        // converge, which matters a lot for a device held steady --
-        // COMPLEMENTARY_FILTER's magnetometer hard-iron calibration and gyro
-        // bias estimation both stall in that case, leaving yaw wrong for the
-        // whole session (see field-test notes in README's attitude-source
-        // section). Flip back to COMPLEMENTARY_FILTER to test the hand-rolled
-        // filter instead.
+        // The app's default when no EXTRA_ATTITUDE_SOURCE is supplied. Kept as
+        // the existing hand-rolled filter for now so this change is purely
+        // additive; flip to PLATFORM_ROTATION_VECTOR to make the (generally
+        // more accurate) platform fusion the default instead.
         private val DEFAULT_ATTITUDE_SOURCE = NativeEngine.AttitudeSource.PLATFORM_ROTATION_VECTOR
     }
 }
