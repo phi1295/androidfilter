@@ -20,4 +20,22 @@
     <string name="map_waiting_for_fix">Waiting for a GPS fix to anchor the filter…</string>
     <string name="map_coordinate_format">%1$.6f, %2$.6f  (±%3$.1f m)</string>
     <string name="map_recenter">Recenter</string>
+    <string name="data_logging">Data Logging</string>
+    <string name="logging_activity_title">Data Logging</string>
+    <string name="logging_streams_heading">Streams to record</string>
+    <string name="logging_streams_hint">Each stream is written to its own CSV. The IMU streams produce hundreds of rows per second; GPS, steps, and filter state are much smaller.</string>
+    <string name="start_logging">Start Logging</string>
+    <string name="stop_logging">Stop Logging</string>
+    <string name="logging_idle">Not recording.</string>
+    <string name="logging_active_format">Recording to:\n%1$s</string>
+    <string name="logging_no_streams_selected">Select at least one stream to record</string>
+    <string name="logging_start_failed">Could not start logging. Make sure tracking is running (Start Tracking on the main screen).</string>
+    <string name="stream_accelerometer">Accelerometer (raw, high rate)</string>
+    <string name="stream_gyroscope">Gyroscope (raw, high rate)</string>
+    <string name="stream_magnetometer">Magnetometer (uncalibrated, high rate)</string>
+    <string name="stream_rotation_vector">Rotation vector (platform fusion, high rate)</string>
+    <string name="stream_pressure">Barometric pressure</string>
+    <string name="stream_step_detector">Step detector events</string>
+    <string name="stream_gps_fix">GPS fixes (incl. outlier-gate outcome)</string>
+    <string name="stream_filter_state">Filter state (position, lat/lon, headings)</string>
 </resources>

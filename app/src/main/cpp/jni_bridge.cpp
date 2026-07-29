@@ -73,6 +73,42 @@ Java_com_androidfilter_app_NativeEngine_nativeOnGpsFix(
                        hasVerticalAccuracy == JNI_TRUE, verticalAccuracyMeters);
 }
 
+// Starts a logging session writing one CSV per selected stream into
+// `sessionDirectory`. `streamMask` is a bitmask of androidfilter::LogStream
+// values -- see NativeEngine.LogStream on the Kotlin side, which must stay
+// in sync. Returns false if no engine is running, no stream was selected, or
+// the files couldn't be opened.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_androidfilter_app_NativeEngine_nativeStartLogging(
+    JNIEnv* env, jobject /*thiz*/, jstring sessionDirectory, jint streamMask) {
+    const char* dirChars = env->GetStringUTFChars(sessionDirectory, nullptr);
+    std::string dir(dirChars ? dirChars : "");
+    env->ReleaseStringUTFChars(sessionDirectory, dirChars);
+
+    std::lock_guard<std::mutex> lock(gEngineMutex);
+    if (!gEngine) {
+        LOGE("Cannot start logging: engine is not running");
+        return JNI_FALSE;
+    }
+    bool started = gEngine->startLogging(dir, static_cast<uint32_t>(streamMask));
+    if (!started) {
+        LOGE("Failed to start logging session in %s", dir.c_str());
+    }
+    return started ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_androidfilter_app_NativeEngine_nativeStopLogging(JNIEnv* /*env*/, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(gEngineMutex);
+    if (gEngine) gEngine->stopLogging();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_androidfilter_app_NativeEngine_nativeIsLoggingActive(JNIEnv* /*env*/, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lock(gEngineMutex);
+    return (gEngine && gEngine->loggingActive()) ? JNI_TRUE : JNI_FALSE;
+}
+
 // Returns [valid, px, py, pz, vx, vy, vz, positionUncertaintyMeters,
 //          originValid, originLat, originLon, originAlt, baroActive,
 //          currentLat, currentLon]

@@ -440,6 +440,59 @@ computed natively (`geo_utils::toGeodetic`, the algebraic inverse of the
 the current local ENU offset, and are only meaningful when `originValid` is
 true.
 
+### Data logging for offline analysis
+
+Most of the constants in `sensor_engine.cpp` are documented estimates rather
+than values measured against real hardware, and the failure modes that matter
+(heading error, stride miscalibration, outlier-gate behaviour) are close to
+invisible from a drawn track alone. `LoggingActivity` (MainActivity's "Data
+Logging" button) records the underlying data to CSV so it can be analyzed and
+the constants tuned against evidence.
+
+Pick any subset of streams; each is written to its own CSV, with a header row
+and a fixed schema, inside a per-session timestamped directory:
+
+| Stream | File | Notes |
+|---|---|---|
+| Accelerometer | `accelerometer.csv` | Raw body frame, gravity included, bias not removed -- exactly what `predict()` is fed |
+| Gyroscope | `gyroscope.csv` | Raw, before bias subtraction |
+| Magnetometer | `magnetometer.csv` | Uncalibrated, so hard-iron offsets can be re-derived offline |
+| Rotation vector | `rotation_vector.csv` | Platform fusion quaternion (x, y, z, w) |
+| Pressure | `pressure.csv` | hPa |
+| Step detector | `step_detector.csv` | Timestamps only |
+| GPS fixes | `gps_fix.csv` | Including whether the outlier gate accepted each fix |
+| Filter state | `filter_state.csv` | Position/velocity/bias, computed lat/lon, gait vs velocity heading, stride scale |
+
+All timestamps are `CLOCK_BOOTTIME` nanoseconds -- the same clock Android
+stamps sensor events with, and the one `SensorEngine` integrates against --
+so the files are directly joinable on time, and gaps in them correspond
+exactly to gaps the filter saw. Absent optional values (a fix with no
+bearing, a heading not yet resolved) are written as empty fields so they load
+as NaN rather than as a fabricated zero.
+
+Two columns exist specifically for the open tuning questions:
+`gps_fix.accepted_by_gate` makes the outlier gate's decisions visible (a gate
+that is too tight or too loose is invisible from the resulting track), and
+`filter_state` carries `gait_heading_rad` alongside `velocity_heading_rad`
+so the two can be differenced -- their disagreement is the heading error that
+used to feed back into PDR.
+
+Sessions land in the app's external files dir, so no storage permission is
+involved and `adb` can retrieve them directly:
+
+```sh
+adb shell ls /sdcard/Android/data/com.androidfilter.app/files/logs
+adb pull /sdcard/Android/data/com.androidfilter.app/files/logs/session_20260729_141530 .
+```
+
+Logging never blocks the sensor thread, which would defeat the point of the
+whole native design: producers only format a row and append it to an
+in-memory buffer under a short-lived lock, and a dedicated writer thread
+swaps those buffers out and performs the file I/O outside it (see
+`data_logger.h`). Recording nothing is the default, and the filter has to be
+running before a session can start, since the engine that owns the sensor
+stream is what does the recording.
+
 ### Testing on a map
 
 For bring-up/field testing without a rooted device or a real system
@@ -502,8 +555,8 @@ full Android build:
 cd app/src/main/cpp
 g++ -std=c++17 -O2 -Wall -Wextra \
   tests/kalman_core_test.cpp kalman_filter.cpp attitude_estimator.cpp geo_utils.cpp pdr_utils.cpp \
-  magnetometer_calibrator.cpp heading_estimator.cpp \
-  -o /tmp/kalman_core_test
+  magnetometer_calibrator.cpp heading_estimator.cpp data_logger.cpp \
+  -pthread -o /tmp/kalman_core_test
 /tmp/kalman_core_test
 ```
 
@@ -518,6 +571,7 @@ app/src/main/cpp/
   pdr_utils.{h,cpp}       Weinberg step-length model for step-based dead reckoning
   magnetometer_calibrator.{h,cpp}  opportunistic hard-iron magnetometer calibration
   heading_estimator.{h,cpp}  gait-derived direction of travel (PCA on horizontal accel)
+  data_logger.{h,cpp}     CSV recording of sensor/filter streams, off the sensor thread
   realtime_thread.{h,cpp} best-effort thread priority elevation
   sensor_engine.{h,cpp}   NDK sensor read loop, owns the filter + attitude estimator
   jni_bridge.cpp          JNI entry points called from NativeEngine.kt
@@ -531,6 +585,8 @@ app/src/main/java/com/androidfilter/app/
   TrackingPreferences.kt      persists the user's on/off intent for BootReceiver
   MainActivity.kt             demo UI; binds to the service like any external client would
   MapActivity.kt              OSMDroid test map; plots live lat/lon from the service
+  LoggingActivity.kt          stream selection + start/stop for CSV data logging
+  LoggingPreferences.kt       persists the selected log streams
   PositionUpdate.kt           Parcelable filter snapshot, shared across the AIDL boundary
 
 app/src/main/aidl/com/androidfilter/app/

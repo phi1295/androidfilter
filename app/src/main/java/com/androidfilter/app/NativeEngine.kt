@@ -56,6 +56,46 @@ object NativeEngine {
     )
 
     /**
+     * A recordable data stream. [bit] must stay in sync with
+     * androidfilter::LogStream in data_logger.h; the mask passed to
+     * [nativeStartLogging] is the bitwise-or of the selected streams' bits.
+     *
+     * The IMU streams ([ACCELEROMETER], [GYROSCOPE], [MAGNETOMETER],
+     * [ROTATION_VECTOR]) each produce hundreds of rows per second, so a long
+     * session with all of them on generates substantial files; [GPS_FIX],
+     * [STEP_DETECTOR], and [FILTER_STATE] are comparatively tiny.
+     */
+    enum class LogStream(val bit: Int) {
+        ACCELEROMETER(1 shl 0),
+        GYROSCOPE(1 shl 1),
+        MAGNETOMETER(1 shl 2),
+        ROTATION_VECTOR(1 shl 3),
+        PRESSURE(1 shl 4),
+        STEP_DETECTOR(1 shl 5),
+        GPS_FIX(1 shl 6),
+        /** Fused output: position/velocity/bias, computed lat/lon, headings. */
+        FILTER_STATE(1 shl 7),
+    }
+
+    /**
+     * Starts writing one CSV per selected stream into [sessionDirectory],
+     * which is created if it doesn't exist. Returns false if the engine
+     * isn't running, [streamMask] selects nothing, or the files can't be
+     * opened.
+     *
+     * Logging is independent of the filter: it can be started and stopped
+     * freely mid-session, and nothing is recorded by default. Writes happen
+     * on a dedicated thread so the sensor thread is never blocked on file
+     * I/O -- see data_logger.h.
+     */
+    external fun nativeStartLogging(sessionDirectory: String, streamMask: Int): Boolean
+
+    /** Flushes and closes the current logging session; safe if not logging. */
+    external fun nativeStopLogging()
+
+    external fun nativeIsLoggingActive(): Boolean
+
+    /**
      * Returns the latest filter state as
      * [valid(0/1), px, py, pz, vx, vy, vz, positionUncertaintyMeters,
      *  originValid(0/1), originLat, originLon, originAlt, baroActive(0/1),

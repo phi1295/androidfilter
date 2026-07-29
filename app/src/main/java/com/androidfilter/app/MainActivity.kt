@@ -90,6 +90,9 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.viewOnMapButton).setOnClickListener {
             startActivity(Intent(this, MapActivity::class.java))
         }
+        findViewById<Button>(R.id.dataLoggingButton).setOnClickListener {
+            startActivity(Intent(this, LoggingActivity::class.java))
+        }
 
         applySustainedPerformanceMode()
 

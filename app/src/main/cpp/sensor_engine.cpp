@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 
 #include "magnetometer_calibrator.h"
 #include "pdr_utils.h"
@@ -193,6 +194,26 @@ constexpr int kMaxConsecutiveRejectedGpsPositionFixes = 3;
 // takes over once there's been a bit of genuine convergence to protect.
 constexpr int kMinPositionFixesBeforeGating = 3;
 
+// How often filter-state rows are written while logging. One row per IMU
+// sample would bury the low-rate streams that actually explain behaviour
+// (GPS fixes, steps) under hundreds of near-identical rows per second; 20 Hz
+// still resolves any jump worth investigating.
+constexpr double kFilterStateLogIntervalSeconds = 0.05;
+
+// Reads the same clock Android stamps sensor events with (CLOCK_BOOTTIME,
+// which is also what SystemClock.elapsedRealtimeNanos() reports), so GPS
+// rows -- whose callbacks carry no sensor timestamp of their own -- land on
+// the same timeline as the IMU rows and the files can be joined on time.
+int64_t monotonicNowNs() {
+    struct timespec ts;
+#if defined(CLOCK_BOOTTIME)
+    clock_gettime(CLOCK_BOOTTIME, &ts);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
+}
+
 int32_t sampleIntervalUs(const ASensor* sensor) {
     int32_t minDelay = ASensor_getMinDelay(sensor);
     return minDelay > 0 ? minDelay : kFallbackSampleIntervalUs;
@@ -302,6 +323,12 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
         haveStepCalibrationCheckpoint_ = true;
     }
 
+    // Recorded for the GPS log below, so post-processing can tell an
+    // origin-establishing fix and a gate-rejected fix apart from an ordinary
+    // accepted one -- all three look identical in the raw coordinates.
+    bool gateEvaluated = false;
+    bool gateAccepted = false;
+
     if (!haveState_) {
         Vector9 initialState{position[0], position[1], position[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
         Matrix9 initialCovariance{};
@@ -316,6 +343,8 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
         bool warmingUp = positionFixesSinceOrigin_ <= kMinPositionFixesBeforeGating;
         bool forceThrough = warmingUp || consecutiveRejectedGpsPositionFixes_ >= kMaxConsecutiveRejectedGpsPositionFixes;
         bool accepted = kalman_.updatePosition(position, positionStdDev, /*gate=*/!forceThrough);
+        gateEvaluated = true;
+        gateAccepted = accepted;
         if (accepted) {
             consecutiveRejectedGpsPositionFixes_ = 0;
         } else {
@@ -370,6 +399,40 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
         // fix causes, so it doesn't need the same outlier defense.
         kalman_.updateVelocity(velocity, velocityStdDev, /*gate=*/false);
     }
+
+    if (logger_.enabled(kLogGpsFix)) {
+        GpsFixRecord record;
+        // Location callbacks carry no sensor-clock timestamp, so stamp with
+        // the same monotonic clock the IMU streams use; that's what makes
+        // the files time-alignable against each other afterwards.
+        record.timestampNs = monotonicNowNs();
+        record.latitudeDeg = latitudeDeg;
+        record.longitudeDeg = longitudeDeg;
+        record.altitudeMeters = altitudeMeters;
+        record.horizontalAccuracyMeters = horizontalAccuracyMeters;
+        record.hasSpeed = hasSpeed;
+        record.speedMps = speedMetersPerSecond;
+        record.hasBearing = hasBearing;
+        record.bearingDeg = bearingDeg;
+        record.speedAccuracyMps = speedAccuracyMetersPerSecond;
+        record.hasVerticalAccuracy = hasVerticalAccuracy;
+        record.verticalAccuracyMeters = verticalAccuracyMeters;
+        record.wasGateEvaluated = gateEvaluated;
+        record.acceptedByGate = gateAccepted;
+        logger_.logGpsFix(record);
+    }
+}
+
+bool SensorEngine::startLogging(const std::string& sessionDirectory, uint32_t streamMask) {
+    return logger_.start(sessionDirectory, streamMask);
+}
+
+void SensorEngine::stopLogging() {
+    logger_.stop();
+}
+
+bool SensorEngine::loggingActive() const {
+    return logger_.active();
 }
 
 EngineSnapshot SensorEngine::snapshot() const {
@@ -512,6 +575,11 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
             switch (event.type) {
                 case ASENSOR_TYPE_GYROSCOPE: {
                     Vector3 gyroReading{event.vector.x, event.vector.y, event.vector.z};
+                    // Raw, before any bias subtraction: post-processing wants
+                    // what the sensor actually reported, so an independently
+                    // computed bias can be compared against the filter's.
+                    logger_.logVector3(kLogGyroscope, event.timestamp,
+                                       gyroReading[0], gyroReading[1], gyroReading[2]);
                     double dt = lastGyroTimestampNs_ == 0
                         ? 0.0
                         : static_cast<double>(event.timestamp - lastGyroTimestampNs_) / 1e9;
@@ -533,6 +601,10 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                 }
                 case ASENSOR_TYPE_MAGNETIC_FIELD: {
                     Vector3 rawMag{event.vector.x, event.vector.y, event.vector.z};
+                    // Uncalibrated, so hard-iron offsets can be re-derived
+                    // offline and checked against MagnetometerCalibrator's.
+                    logger_.logVector3(kLogMagnetometer, event.timestamp,
+                                       rawMag[0], rawMag[1], rawMag[2]);
                     magnetometerCalibrator.observe(rawMag);
                     latestMag = magnetometerCalibrator.apply(rawMag);
                     haveMag = true;
@@ -544,10 +616,12 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                     // only mode that enables this sensor), so no separate
                     // guard is needed here.
                     Quaternion q{event.data[0], event.data[1], event.data[2], event.data[3]};
+                    logger_.logRotationVector(event.timestamp, q.x, q.y, q.z, q.w);
                     attitude_.setRotationDirectly(toRotationMatrix(q));
                     break;
                 }
                 case ASENSOR_TYPE_STEP_DETECTOR: {
+                    logger_.logEvent(kLogStepDetector, event.timestamp);
                     double stepDt = lastStepTimestampNs == 0
                         ? 0.0
                         : static_cast<double>(event.timestamp - lastStepTimestampNs) / 1e9;
@@ -581,7 +655,10 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                             // different" from the current (drifted) state
                             // would defeat its purpose.
                             double gaitHeadingRad = 0.0;
-                            if (headingEstimator_.computeHeading(gaitHeadingRad)) {
+                            bool haveGaitHeading = headingEstimator_.computeHeading(gaitHeadingRad);
+                            haveLastGaitHeading_ = haveGaitHeading;
+                            if (haveGaitHeading) lastGaitHeadingRad_ = gaitHeadingRad;
+                            if (haveGaitHeading) {
                                 // Preferred path: take direction from the
                                 // gait itself and magnitude from the step
                                 // model, so the whole velocity vector is
@@ -642,6 +719,7 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                     // data[0] holds hPa, mirroring Java's SensorEvent.values[0]
                     // contract for TYPE_PRESSURE.
                     double pressureHpa = event.data[0];
+                    logger_.logScalar(kLogPressure, event.timestamp, pressureHpa);
                     lastRawPressureAltitudeMeters_ = pressureAltitudeMeters(pressureHpa);
                     haveBaro_ = true;
                     if (haveState_ && haveBaroCalibration_) {
@@ -652,6 +730,12 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                 }
                 case ASENSOR_TYPE_ACCELEROMETER: {
                     Vector3 accelReading{event.vector.x, event.vector.y, event.vector.z};
+                    // Raw body-frame reading: gravity still in it, bias not
+                    // removed, not rotated -- exactly what predict() is fed,
+                    // so an offline reimplementation can reproduce the filter
+                    // bit for bit from these files.
+                    logger_.logVector3(kLogAccelerometer, event.timestamp,
+                                       accelReading[0], accelReading[1], accelReading[2]);
                     if (haveMag) {
                         attitude_.correct(accelReading, latestMag, kAttitudeCorrectionGain);
                     }
@@ -744,6 +828,61 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                                 {kZuptVelocityStdDev, kZuptVelocityStdDev, kZuptVelocityStdDev},
                                 /*gate=*/false);
                             lastZuptTimestampNs = event.timestamp;
+                        }
+
+                        // Fused output, throttled -- see
+                        // kFilterStateLogIntervalSeconds. Emitted last in
+                        // this case so it reflects every correction this
+                        // sample produced rather than the pre-update state.
+                        if (logger_.enabled(kLogFilterState) &&
+                            (lastFilterStateLogNs_ == 0 ||
+                             static_cast<double>(event.timestamp - lastFilterStateLogNs_) / 1e9 >=
+                                 kFilterStateLogIntervalSeconds)) {
+                            lastFilterStateLogNs_ = event.timestamp;
+
+                            Vector3 statePosition = kalman_.position();
+                            Vector3 stateVelocity = kalman_.velocity();
+                            Vector3 accelBias = kalman_.accelBiasBody();
+
+                            FilterStateRecord record;
+                            record.timestampNs = event.timestamp;
+                            record.east = statePosition[0];
+                            record.north = statePosition[1];
+                            record.up = statePosition[2];
+                            record.velocityEast = stateVelocity[0];
+                            record.velocityNorth = stateVelocity[1];
+                            record.velocityUp = stateVelocity[2];
+                            record.accelBiasX = accelBias[0];
+                            record.accelBiasY = accelBias[1];
+                            record.accelBiasZ = accelBias[2];
+                            // Same definition snapshot() reports, so the log
+                            // and the live API never disagree.
+                            const Matrix9& covariance = kalman_.covariance();
+                            record.positionUncertaintyMeters = std::sqrt(std::max(
+                                0.0, covariance[0][0] + covariance[1][1] + covariance[2][2]));
+                            record.haveOrigin = origin_.valid;
+                            if (origin_.valid) {
+                                GeoPosition current =
+                                    toGeodetic(origin_, statePosition[0], statePosition[1]);
+                                record.latitudeDeg = current.latitudeDeg;
+                                record.longitudeDeg = current.longitudeDeg;
+                            }
+                            record.haveGaitHeading = haveLastGaitHeading_;
+                            record.gaitHeadingRad = lastGaitHeadingRad_;
+                            // Logged alongside the gait heading specifically
+                            // so the two can be differenced offline: their
+                            // disagreement is the heading error that used to
+                            // feed back into PDR.
+                            double horizontal = std::sqrt(stateVelocity[0] * stateVelocity[0] +
+                                                          stateVelocity[1] * stateVelocity[1]);
+                            record.haveVelocityHeading = horizontal >= kPdrMinDirectionSpeedMps;
+                            if (record.haveVelocityHeading) {
+                                record.velocityHeadingRad =
+                                    std::atan2(stateVelocity[0], stateVelocity[1]);
+                            }
+                            record.stepLengthScale = stepLengthScale_;
+                            record.baroActive = haveBaroCalibration_;
+                            logger_.logFilterState(record);
                         }
                     }
                     break;

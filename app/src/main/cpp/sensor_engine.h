@@ -7,6 +7,7 @@
 #include <thread>
 
 #include "attitude_estimator.h"
+#include "data_logger.h"
 #include "geo_utils.h"
 #include "heading_estimator.h"
 #include "kalman_filter.h"
@@ -113,6 +114,16 @@ public:
 
     EngineSnapshot snapshot() const;
 
+    // Starts recording the selected streams (a bitmask of LogStream values)
+    // as CSV files in `sessionDirectory`, which is created if needed.
+    // Returns false if the directory or files can't be opened, or if no
+    // stream was selected. Independent of the filter itself: logging can be
+    // started and stopped freely while a session runs, and recording
+    // nothing is the default.
+    bool startLogging(const std::string& sessionDirectory, uint32_t streamMask);
+    void stopLogging();
+    bool loggingActive() const;
+
 private:
     void threadMain(std::string packageName, AttitudeSource attitudeSource);
 
@@ -159,6 +170,26 @@ private:
     // rejected forever -- only touched from onGpsFix, but kept under
     // mutex_ alongside the other GPS-fix bookkeeping for consistency.
     int consecutiveRejectedGpsPositionFixes_ = 0;
+
+    // Offline-analysis recorder. Has its own internal synchronization (see
+    // data_logger.h), so it deliberately does NOT rely on mutex_ -- start
+    // and stop arrive from the JNI thread while the sensor thread is
+    // logging, and blocking the sensor thread on file I/O is exactly what
+    // this project exists to avoid.
+    DataLogger logger_;
+
+    // Last gait heading PDR actually used, recorded so the filter-state log
+    // can report it without calling HeadingEstimator::computeHeading()
+    // again -- that call updates the estimator's disambiguation reference,
+    // so invoking it merely to observe a value would perturb the thing
+    // being measured.
+    bool haveLastGaitHeading_ = false;
+    double lastGaitHeadingRad_ = 0.0;
+
+    // Throttles filter-state rows to kFilterStateLogInterval rather than
+    // emitting one per IMU sample, which would swamp the far more
+    // interesting low-rate streams.
+    int64_t lastFilterStateLogNs_ = 0;
 
     // Counts position fixes received since the origin was established
     // (including the one that established it). The origin itself is never

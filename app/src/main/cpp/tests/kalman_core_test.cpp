@@ -7,8 +7,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <string>
 
 #include "../attitude_estimator.h"
+#include "../data_logger.h"
 #include "../geo_utils.h"
 #include "../heading_estimator.h"
 #include "../kalman_filter.h"
@@ -783,6 +787,176 @@ void testHeadingEstimatorResetClearsResolution() {
     }
 }
 
+// --- DataLogger -------------------------------------------------------
+
+const char* kLogTestDirectory = "/tmp/androidfilter_datalogger_test";
+
+// Returns the file's contents, or an empty string if it doesn't exist.
+std::string readWholeFile(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::string();
+    std::ostringstream contents;
+    contents << in.rdbuf();
+    return contents.str();
+}
+
+std::string logTestPath(androidfilter::LogStream stream) {
+    return std::string(kLogTestDirectory) + "/" + androidfilter::logStreamFileName(stream);
+}
+
+void removeLogTestFiles() {
+    for (int i = 0; i < androidfilter::kLogStreamCount; ++i) {
+        std::remove(logTestPath(static_cast<androidfilter::LogStream>(1u << i)).c_str());
+    }
+}
+
+void expectContains(const std::string& haystack, const std::string& needle, const char* what) {
+    if (haystack.find(needle) == std::string::npos) {
+        std::fprintf(stderr, "FAIL: %s -- did not find \"%s\" in:\n%s\n",
+                     what, needle.c_str(), haystack.c_str());
+        ++gFailures;
+    }
+}
+
+void testDataLoggerWritesOnlyTheStreamsItWasAskedFor() {
+    removeLogTestFiles();
+    androidfilter::DataLogger logger;
+    if (!logger.start(kLogTestDirectory, androidfilter::kLogAccelerometer)) {
+        std::fprintf(stderr, "FAIL: logger failed to start\n");
+        ++gFailures;
+        return;
+    }
+
+    if (!logger.enabled(androidfilter::kLogAccelerometer)) {
+        std::fprintf(stderr, "FAIL: requested stream reports disabled\n");
+        ++gFailures;
+    }
+    if (logger.enabled(androidfilter::kLogGyroscope)) {
+        std::fprintf(stderr, "FAIL: unrequested stream reports enabled\n");
+        ++gFailures;
+    }
+
+    logger.logVector3(androidfilter::kLogAccelerometer, 1234, 1.5, -2.5, 9.8);
+    // Not requested: must be dropped rather than buffered or written.
+    logger.logVector3(androidfilter::kLogGyroscope, 1234, 0.1, 0.2, 0.3);
+    logger.stop();
+
+    std::string accel = readWholeFile(logTestPath(androidfilter::kLogAccelerometer));
+    expectContains(accel, "timestamp_ns,ax_mps2,ay_mps2,az_mps2", "accelerometer header written");
+    expectContains(accel, "1234,1.5,-2.5,9.8", "accelerometer row written");
+
+    if (!readWholeFile(logTestPath(androidfilter::kLogGyroscope)).empty()) {
+        std::fprintf(stderr, "FAIL: wrote a file for a stream that was not enabled\n");
+        ++gFailures;
+    }
+    removeLogTestFiles();
+}
+
+void testDataLoggerRejectsAnEmptyStreamMask() {
+    androidfilter::DataLogger logger;
+    if (logger.start(kLogTestDirectory, 0)) {
+        std::fprintf(stderr, "FAIL: started a session with no streams selected\n");
+        ++gFailures;
+        logger.stop();
+    }
+    if (logger.active()) {
+        std::fprintf(stderr, "FAIL: logger active after a rejected start\n");
+        ++gFailures;
+    }
+}
+
+void testDataLoggerDropsRowsWhenInactive() {
+    removeLogTestFiles();
+    androidfilter::DataLogger logger;
+    // Never started: every log call must be a no-op rather than a crash.
+    logger.logVector3(androidfilter::kLogAccelerometer, 1, 1.0, 2.0, 3.0);
+    logger.logEvent(androidfilter::kLogStepDetector, 2);
+    logger.logScalar(androidfilter::kLogPressure, 3, 1013.25);
+    if (logger.enabled(androidfilter::kLogAccelerometer)) {
+        std::fprintf(stderr, "FAIL: inactive logger reports a stream enabled\n");
+        ++gFailures;
+    }
+    if (!readWholeFile(logTestPath(androidfilter::kLogAccelerometer)).empty()) {
+        std::fprintf(stderr, "FAIL: inactive logger wrote a file\n");
+        ++gFailures;
+    }
+}
+
+void testDataLoggerRendersAbsentOptionalFieldsAsEmpty() {
+    removeLogTestFiles();
+    androidfilter::DataLogger logger;
+    logger.start(kLogTestDirectory, androidfilter::kLogGpsFix);
+
+    // A fix with no speed/bearing/vertical accuracy -- common indoors and on
+    // a cold lock. Those columns must come out empty (NaN when loaded), not
+    // as a fabricated 0, which would otherwise average into any analysis.
+    androidfilter::GpsFixRecord record;
+    record.timestampNs = 42;
+    record.latitudeDeg = 47.6062;
+    record.longitudeDeg = -122.3321;
+    record.altitudeMeters = 56.0;
+    record.horizontalAccuracyMeters = 8.0;
+    record.hasSpeed = false;
+    record.hasBearing = false;
+    record.hasVerticalAccuracy = false;
+    record.speedAccuracyMps = 1.5;
+    record.wasGateEvaluated = true;
+    record.acceptedByGate = false;
+    logger.logGpsFix(record);
+    logger.stop();
+
+    std::string gps = readWholeFile(logTestPath(androidfilter::kLogGpsFix));
+    // ...,horiz_acc,<speed>,<bearing>,speed_acc,<vert_acc>,evaluated,accepted
+    expectContains(gps, "42,47.606200000,-122.332100000,56,8,,,1.5,,1,0",
+                   "absent optional GPS fields render empty");
+    removeLogTestFiles();
+}
+
+void testDataLoggerPreservesLatLonPrecision() {
+    removeLogTestFiles();
+    androidfilter::DataLogger logger;
+    logger.start(kLogTestDirectory, androidfilter::kLogFilterState);
+
+    // Fixed-point, not %g: at 9 *significant* digits a longitude near -122
+    // would keep only ~5 decimal places, quantizing to roughly a metre --
+    // on exactly the quantity being analyzed.
+    androidfilter::FilterStateRecord record;
+    record.timestampNs = 7;
+    record.haveOrigin = true;
+    record.latitudeDeg = 47.606212345;
+    record.longitudeDeg = -122.332187654;
+    record.stepLengthScale = 1.0;
+    logger.logFilterState(record);
+    logger.stop();
+
+    std::string state = readWholeFile(logTestPath(androidfilter::kLogFilterState));
+    expectContains(state, "47.606212345", "latitude keeps sub-metre precision");
+    expectContains(state, "-122.332187654", "longitude keeps sub-metre precision");
+    removeLogTestFiles();
+}
+
+void testDataLoggerRestartClosesThePreviousSession() {
+    removeLogTestFiles();
+    androidfilter::DataLogger logger;
+    logger.start(kLogTestDirectory, androidfilter::kLogAccelerometer);
+    logger.logVector3(androidfilter::kLogAccelerometer, 111, 1.0, 1.0, 1.0);
+
+    // Restarting truncates and reopens: the earlier row must not survive,
+    // otherwise sessions silently concatenate and timestamps go backwards
+    // partway through a file.
+    logger.start(kLogTestDirectory, androidfilter::kLogAccelerometer);
+    logger.logVector3(androidfilter::kLogAccelerometer, 222, 2.0, 2.0, 2.0);
+    logger.stop();
+
+    std::string accel = readWholeFile(logTestPath(androidfilter::kLogAccelerometer));
+    expectContains(accel, "222,2,2,2", "second session's row present");
+    if (accel.find("111,1,1,1") != std::string::npos) {
+        std::fprintf(stderr, "FAIL: restart left the previous session's rows in place\n");
+        ++gFailures;
+    }
+    removeLogTestFiles();
+}
+
 void testWeinbergStepLengthCeilingDividedByMinIntervalExceedsPdrSpeedCeiling() {
     // Documents exactly why SensorEngine needs its own plausibility ceiling
     // on PDR-*implied speed*, separate from this step-*length* clamp: the
@@ -857,6 +1031,12 @@ int main() {
     testHeadingEstimatorTracksATurn();
     testHeadingEstimatorNeedsAFullEnoughWindow();
     testHeadingEstimatorResetClearsResolution();
+    testDataLoggerWritesOnlyTheStreamsItWasAskedFor();
+    testDataLoggerRejectsAnEmptyStreamMask();
+    testDataLoggerDropsRowsWhenInactive();
+    testDataLoggerRendersAbsentOptionalFieldsAsEmpty();
+    testDataLoggerPreservesLatLonPrecision();
+    testDataLoggerRestartClosesThePreviousSession();
 
     if (gFailures == 0) {
         std::printf("All native core tests passed.\n");

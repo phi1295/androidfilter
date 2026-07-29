@@ -63,6 +63,14 @@
             android:exported="false"
             android:label="@string/map_activity_title" />
 
+        <!-- Testing/analysis only: selects and records raw sensor + fused
+             filter streams to CSV. Unexported for the same reason as
+             MapActivity. -->
+        <activity
+            android:name=".LoggingActivity"
+            android:exported="false"
+            android:label="@string/logging_activity_title" />
+
         <!-- Exported so any app on the device can bind and consume position
              updates (see README.md); android:permission requires the caller
              to hold BIND_POSITION_SERVICE, declared above. -->
