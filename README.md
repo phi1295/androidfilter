@@ -113,13 +113,9 @@ frame, meters and m/s:
   This turns the unbounded quadratic-in-time error of pure double
   integration into something closer to linear-in-distance-walked. The
   population-average step-length constant (`kWeinbergStepLengthConstant =
-  0.5`) is refined toward the actual user's stride opportunistically: over
-  any GPS-confirmed walking window of at least 20m (and enough accumulated
-  steps to not be noise-dominated), `SensorEngine::onGpsFix` compares
-  GPS-implied distance to what PDR implied over the same window and
-  adjusts a bounded scale multiplier toward whatever ratio would have made
-  them match -- the same re-anchoring pattern as the barometer and yaw,
-  applied to stride length.
+  0.5`) is fitted to the actual user's stride from ordinary walking -- see
+  "Keeping the stride calibrated" below, which is where most of the
+  GPS-free accuracy actually comes from.
 - **PDR stands down while GPS is healthy**: PDR exists to bound drift
   *through a gap*, not to compete with a working fix, so its velocity
   correction is suppressed while an accurate GPS position fix has been
@@ -510,38 +506,47 @@ true.
 
 ### Keeping the stride calibrated
 
-Because stride calibration dominates GPS-free error, three things exist to
-make it happen correctly and then stay happened:
+Because stride calibration dominates GPS-free error, it has to happen from
+ordinary walking rather than from anything the user is asked to do specially.
 
-- **Straightness requirement.** The GPS side of the calibration ratio is a
-  straight-line displacement from the window's checkpoint, while the PDR side
-  is an accumulated *path length*. Turning within the window compares two
-  different quantities and biases the fitted stride downwards -- an L-shaped
-  50 m + 50 m walk covers 100 m of path but only 71 m of displacement, which
-  would shrink the estimate by 29%. Total absolute heading change is now
-  accumulated from GPS course-over-ground, and a window that turns more than
-  `kMaxCalibrationWindowTurnRad` (~35°) is abandoned and restarted rather than
-  fitted.
-- **A window long enough to beat GPS noise.** Two fixes accurate to ~5 m over
-  a 50 m baseline give roughly a 14% distance error; over the previous 20 m
-  floor it was nearer 35% -- enough noise that the "calibrated" scale wandered
-  about as much as the population default it replaced. The floor is now 50 m,
-  and `kCalibrationWindowsForConfidence` consecutive successful windows are
-  required before the scale counts as genuinely fitted, since one window can
-  be a fluke of GPS noise while agreement across several is evidence.
-- **Persistence across sessions.** `StrideCalibration.kt` stores the fitted
-  scale in `SharedPreferences`; `DeadReckoningService` seeds it into the
-  engine before any stepping happens, and saves it every 30 s as well as at
-  shutdown -- a foreground service is routinely killed outright (memory
-  pressure, force stop) without `onDestroy` ever running. Without this, every
-  restart re-paid the uncalibrated penalty in full no matter how much walking
-  had already been done. Only genuinely calibrated values are written back, so
-  a partially-converged scale from a session that never completed enough
-  windows can't masquerade as a fitted one later.
+The difficulty is that the GPS side of the comparison is a straight-line
+displacement while the PDR side is an accumulated path length, so a route that
+turns compares two different quantities and biases the fitted stride
+*downwards* -- an L-shaped 50 m + 50 m walk covers 100 m of path but only 71 m
+of displacement, understating stride by 29%. Demanding a long straight walk to
+dodge that is not a reasonable requirement.
 
-The main screen shows the current state (`stride: calibrated (x1.08)`, or
-`stride: NOT calibrated`), so it's possible to tell *before* starting a
-GPS-free test whether PDR is actually ready for it.
+So `StrideCalibrator` (`stride_calibrator.cpp`) lets **turns define the
+segments** instead of disqualifying them. A segment ends when the direction of
+travel has swung past ~20°, which makes every segment straight by construction
+and its displacement a valid stand-in for its path length. Walking down a
+corridor, round a corner, and down the next produces usable segments on its
+own. Segments are combined by least squares through the origin rather than
+applied individually, so a segment only has to carry signal -- not be accurate
+alone -- and the estimate keeps sharpening with any further walking.
+
+Accuracy scales as roughly `sigma / sqrt(segmentLength * totalDistance)`, so
+the calibrator is fed the *filtered* position rather than raw fixes: a metre or
+two of endpoint error instead of five is a direct multiplier on how much
+walking is needed. That isn't circular, because PDR stands down whenever GPS
+is healthy -- during exactly the periods that produce segments, the filtered
+track is GPS-driven. Measured against simulated routes with 90° corners, this
+recovers a true stride scale to within a few percent over 200-400 m of
+ordinary walking, including on 25 m legs that turn more often than they run.
+
+The fitted scale is persisted (`StrideCalibration.kt`): `DeadReckoningService`
+seeds it into the engine before any stepping happens and saves it every 30 s
+as well as at shutdown, since a foreground service is routinely killed outright
+without `onDestroy` running. Without persistence every restart re-paid the
+uncalibrated penalty in full regardless of how much walking had already been
+done. A restored scale is weighted as though it had been earned over the
+confidence threshold's worth of walking, so later segments refine it rather
+than the first short one yanking it around, and only genuinely calibrated
+values are written back.
+
+The main screen shows the state (`stride: calibrated (x1.08)` or
+`stride: learning`), so it's visible before a GPS-free test whether PDR is
+ready for one.
 
 ### Data logging for offline analysis
 
@@ -659,6 +664,7 @@ cd app/src/main/cpp
 g++ -std=c++17 -O2 -Wall -Wextra \
   tests/kalman_core_test.cpp kalman_filter.cpp attitude_estimator.cpp geo_utils.cpp pdr_utils.cpp \
   magnetometer_calibrator.cpp heading_estimator.cpp data_logger.cpp \
+  stride_calibrator.cpp \
   -pthread -o /tmp/kalman_core_test
 /tmp/kalman_core_test
 ```
@@ -675,6 +681,7 @@ app/src/main/cpp/
   magnetometer_calibrator.{h,cpp}  opportunistic hard-iron magnetometer calibration
   heading_estimator.{h,cpp}  gait-derived direction of travel (PCA on horizontal accel)
   data_logger.{h,cpp}     CSV recording of sensor/filter streams, off the sensor thread
+  stride_calibrator.{h,cpp}  fits per-user stride from turn-bounded GPS segments
   realtime_thread.{h,cpp} best-effort thread priority elevation
   sensor_engine.{h,cpp}   NDK sensor read loop, owns the filter + attitude estimator
   jni_bridge.cpp          JNI entry points called from NativeEngine.kt

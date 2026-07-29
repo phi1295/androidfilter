@@ -11,6 +11,7 @@
 #include "geo_utils.h"
 #include "heading_estimator.h"
 #include "kalman_filter.h"
+#include "stride_calibrator.h"
 
 namespace androidfilter {
 
@@ -179,23 +180,10 @@ private:
     // onGpsFix (each fix may compare accumulated GPS distance to
     // accumulated PDR-implied distance and adjust stepLengthScale_), so
     // these live under mutex_ too.
-    double stepLengthScale_ = 1.0;
-    double accumulatedRawStepLength_ = 0.0;
-    bool haveStepCalibrationCheckpoint_ = false;
-    Vector3 stepCalibrationCheckpointPosition_{};
-    // False until stepLengthScale_ has actually been fitted against GPS
-    // enough times to be trusted; while false, PDR must advertise much wider
-    // speed uncertainty, since it is running on a population-average stride.
-    bool haveCalibratedStepLength_ = false;
-    int successfulCalibrationWindows_ = 0;
-
-    // Straightness tracking for the current calibration window. The GPS side
-    // of the calibration ratio is a straight-line displacement while the PDR
-    // side is a path length, so a window containing much turning compares two
-    // different quantities -- see kMaxCalibrationWindowTurnRad.
-    bool haveCalibrationWindowBearing_ = false;
-    double calibrationWindowLastBearingRad_ = 0.0;
-    double calibrationWindowTotalTurnRad_ = 0.0;
+    // Fits the per-user stride from ordinary walking (see
+    // stride_calibrator.h). Fed swing factors by the step handler and GPS
+    // fixes by onGpsFix, both under mutex_.
+    StrideCalibrator strideCalibrator_;
 
     // Timestamp (CLOCK_BOOTTIME, matching sensor event timestamps) of the
     // last GPS position fix that was both accurate and accepted by the

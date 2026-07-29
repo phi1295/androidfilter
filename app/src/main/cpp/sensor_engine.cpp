@@ -151,7 +151,7 @@ constexpr double kPdrSuppressionAfterGpsSeconds = 5.0;
 constexpr double kMaxHorizontalAccuracyForPdrSuppressionMeters = 15.0;
 
 // Relative speed uncertainty to claim before GPS-anchored stride calibration
-// has actually fitted stepLengthScale_ to this user. kWeinbergStepLengthConstant
+// has fitted a stride scale for this user. kWeinbergStepLengthConstant
 // is a population average and individual stride departs from it by tens of
 // percent, so the calibrated figure (kPdrSpeedRelativeStdDev) is badly
 // overconfident until that fit has happened -- and an overconfident wrong
@@ -183,32 +183,30 @@ constexpr double kGpsHeadingCorrectionGain = 0.3; // fraction of the discrepancy
 // noise; only resets the checkpoint after actually calibrating, so a
 // too-small window just keeps accumulating instead of restarting.
 //
-// The window must also be reasonably STRAIGHT. The GPS side of the ratio is a
-// straight-line displacement from the checkpoint, while the PDR side is an
-// accumulated path length, so any turning within the window makes the two
-// incommensurable and biases the fitted stride *downwards* -- walking an
-// L-shape (50 m north then 50 m east) covers 100 m of path but only 71 m of
-// displacement, which would shrink the stride estimate by 29%. Total absolute
-// heading change over the window is accumulated from GPS course-over-ground
-// and the window is abandoned once it exceeds kMaxCalibrationWindowTurnRad,
-// rather than quietly calibrating on a ratio that means nothing.
+// Turning is the difficulty. The GPS side of the ratio is a straight-line
+// displacement while the PDR side is an accumulated path length, so a route
+// that turns compares two different quantities and biases the fitted stride
+// downwards -- an L-shaped 50 m + 50 m walk covers 100 m of path but only
+// 71 m of displacement. Demanding the user walk a long straight line to
+// avoid that is not a reasonable thing to require of them.
 //
-// The distance floor is also generous relative to GPS noise: over a 50 m
-// baseline two fixes accurate to ~5 m give roughly a 14% distance error,
-// which the calibration gain then smooths across windows. A 20 m window
-// would be nearer 35% -- enough noise to make the "calibrated" scale wander
-// as much as the population default it replaces.
-constexpr double kMinCalibrationWindowDistanceMeters = 50.0;
-constexpr double kMinCalibrationWindowStepSum = 15.0; // accumulated (unscaled) swing factor, not a step count
-constexpr double kMaxHorizontalAccuracyForStepCalibrationMeters = 15.0;
-constexpr double kMaxCalibrationWindowTurnRad = 0.6; // ~35 degrees of total turning
-constexpr double kStepLengthCalibrationGain = 0.3; // per qualifying window, not a full snap
-constexpr double kMinStepLengthScale = 0.5;
-constexpr double kMaxStepLengthScale = 2.0;
-// Consecutive successful windows before the scale is treated as genuinely
-// fitted (and PDR is allowed to advertise its tighter uncertainty). One
-// window can be a fluke of GPS noise; agreement across several is evidence.
-constexpr int kCalibrationWindowsForConfidence = 2;
+// Instead, turns *define the segments*: a segment ends when the direction of
+// travel has changed appreciably, so every segment is straight by
+// construction and its displacement genuinely equals its path length.
+// Ordinary walking -- down a corridor, round a corner, down the next --
+// produces usable segments on its own, with no special behaviour.
+//
+// Segments are then combined by least squares through the origin
+// (scale = sum(pdr*gps) / sum(pdr*pdr)) rather than each one being applied
+// separately. Fitting across accumulated evidence means individual segments
+// need only be long enough to carry signal, not long enough to be accurate
+// on their own, and the estimate keeps improving as more walking happens.
+// Total accumulated straight-segment distance before the fit is used at all,
+// and before it is trusted enough for PDR to claim its tighter uncertainty.
+// Error in the fit falls as roughly sigma/sqrt(segmentLength * totalDistance),
+// so ~100 m of accumulated segments against a filtered position good to a
+// metre or two lands in the few-percent range -- and it accrues from any
+// walking at all, rather than requiring one uninterrupted stretch.
 
 // GPS position outlier gating. KalmanFilter9D::updatePosition rejects a fix
 // whose Mahalanobis distance from the current estimate is implausibly large
@@ -335,69 +333,18 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
         haveBaroCalibration_ = true;
     }
 
-    // GPS-anchored PDR step-length calibration: compare GPS-implied
-    // horizontal distance since the last checkpoint to what PDR would have
-    // implied over the same window at the current scale, and adjust the
-    // scale toward whatever ratio would have made them match. See the
-    // kMinCalibrationWindowDistanceMeters comment above for why a window
-    // has to qualify before this fires, and why the checkpoint only resets
-    // on success.
-    // Accumulate how much the direction of travel has turned within the
-    // current window, from GPS course-over-ground (only meaningful while
-    // actually moving). See kMaxCalibrationWindowTurnRad for why a window
-    // that turns much is unusable rather than merely less accurate.
-    if (hasBearing && hasSpeed && speedMetersPerSecond >= kMinGpsSpeedForHeadingCorrectionMps) {
-        double bearingRadNow = bearingDeg * M_PI / 180.0;
-        if (haveCalibrationWindowBearing_) {
-            calibrationWindowTotalTurnRad_ +=
-                std::fabs(wrapAngleToPi(bearingRadNow - calibrationWindowLastBearingRad_));
-        }
-        calibrationWindowLastBearingRad_ = bearingRadNow;
-        haveCalibrationWindowBearing_ = true;
-    }
-
-    // Restarts the calibration window here and now, discarding whatever was
-    // accumulated. Used both after a successful fit and when a window turns
-    // out to be unusable.
-    auto restartCalibrationWindow = [&]() {
-        stepCalibrationCheckpointPosition_ = {local.east, local.north, local.up};
-        haveStepCalibrationCheckpoint_ = true;
-        accumulatedRawStepLength_ = 0.0;
-        calibrationWindowTotalTurnRad_ = 0.0;
-        haveCalibrationWindowBearing_ = false;
-    };
-
-    if (haveStepCalibrationCheckpoint_) {
-        double dx = local.east - stepCalibrationCheckpointPosition_[0];
-        double dy = local.north - stepCalibrationCheckpointPosition_[1];
-        double gpsDistanceMeters = std::sqrt(dx * dx + dy * dy);
-        double pdrDistanceAtCurrentScale =
-            accumulatedRawStepLength_ * kWeinbergStepLengthConstant * stepLengthScale_;
-
-        if (calibrationWindowTotalTurnRad_ > kMaxCalibrationWindowTurnRad) {
-            // Too much turning for a straight-line displacement to stand in
-            // for distance walked. Start a fresh window rather than fitting
-            // the stride to a ratio that understates it.
-            restartCalibrationWindow();
-        } else if (horiz < kMaxHorizontalAccuracyForStepCalibrationMeters &&
-                   gpsDistanceMeters >= kMinCalibrationWindowDistanceMeters &&
-                   accumulatedRawStepLength_ >= kMinCalibrationWindowStepSum &&
-                   pdrDistanceAtCurrentScale > 1e-6) {
-            double impliedScale = stepLengthScale_ * (gpsDistanceMeters / pdrDistanceAtCurrentScale);
-            double blended = stepLengthScale_ + kStepLengthCalibrationGain * (impliedScale - stepLengthScale_);
-            stepLengthScale_ = std::clamp(blended, kMinStepLengthScale, kMaxStepLengthScale);
-
-            ++successfulCalibrationWindows_;
-            if (successfulCalibrationWindows_ >= kCalibrationWindowsForConfidence) {
-                haveCalibratedStepLength_ = true;
-            }
-            restartCalibrationWindow();
-        }
-        // Otherwise the window simply hasn't qualified yet -- keep
-        // accumulating rather than restarting, so slow walking or sparse
-        // fixes still eventually produce a usable window.
-    } else {
-        restartCalibrationWindow();
+    // Stride calibration. Segment endpoints come from the *filtered* position
+    // rather than the raw fix: it fuses many fixes, so endpoint error is a
+    // metre or two instead of five, and calibration accuracy scales directly
+    // with that. Not circular, because PDR stands down whenever GPS is
+    // healthy (see kPdrSuppressionAfterGpsSeconds) -- during exactly the
+    // periods that produce segments, the filtered track is GPS-driven.
+    {
+        Vector3 here = haveState_ ? kalman_.position() : Vector3{local.east, local.north, local.up};
+        bool movingWithBearing =
+            hasBearing && hasSpeed && speedMetersPerSecond >= kMinGpsSpeedForHeadingCorrectionMps;
+        strideCalibrator_.onFix(here[0], here[1], horiz, movingWithBearing,
+                                bearingDeg * M_PI / 180.0);
     }
 
     // Recorded for the GPS log below, so post-processing can tell an
@@ -508,26 +455,21 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
 
 void SensorEngine::seedStepLengthCalibration(double scale, bool calibrated) {
     std::lock_guard<std::mutex> lock(mutex_);
-    stepLengthScale_ = std::clamp(scale, kMinStepLengthScale, kMaxStepLengthScale);
-    haveCalibratedStepLength_ = calibrated;
-    // A seeded scale counts as already-confident, so a restart mid-walk
-    // doesn't drop back to the wide uncalibrated uncertainty while it
-    // re-earns windows it has effectively already earned.
-    successfulCalibrationWindows_ = calibrated ? kCalibrationWindowsForConfidence : 0;
+    strideCalibrator_.seed(scale, calibrated);
 }
 
 double SensorEngine::stepLengthScale() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return stepLengthScale_;
+    return strideCalibrator_.scale();
 }
 
 bool SensorEngine::haveStepLengthCalibration() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return haveCalibratedStepLength_;
+    return strideCalibrator_.calibrated();
 }
 
 Vector3 SensorEngine::pdrVelocityStdDev(double speedMps) const {
-    double relative = haveCalibratedStepLength_ ? kPdrSpeedRelativeStdDev
+    double relative = strideCalibrator_.calibrated() ? kPdrSpeedRelativeStdDev
                                                 : kPdrSpeedRelativeStdDevUncalibrated;
     double speedStd = std::max(kPdrSpeedMinStdDev, speedMps * relative);
     // Vertical is left effectively unconstrained: a step model says nothing
@@ -745,7 +687,7 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                         // GPS-anchored calibration bookkeeping in onGpsFix.
                         double swingFactor = weinbergSwingFactor(swing);
                         double stepLength =
-                            weinbergStepLengthMeters(swing, kWeinbergStepLengthConstant * stepLengthScale_);
+                            weinbergStepLengthMeters(swing, kWeinbergStepLengthConstant * strideCalibrator_.scale());
                         double impliedSpeed = stepLength / stepDt;
 
                         if (impliedSpeed > kMaxPlausiblePdrSpeedMps) {
@@ -753,7 +695,7 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                             // the velocity correction and the step-length
                             // calibration accumulation below, since folding
                             // a bad swing measurement into
-                            // accumulatedRawStepLength_ would also corrupt
+                            // a bad swing into the calibrator would also corrupt
                             // GPS-anchored step-length calibration.
                             LOGW("PDR step implies %.2f m/s (swing=%.2fm/s^2, stepDt=%.2fs), exceeding the %.1f "
                                  "m/s plausibility ceiling; treating as a misfire and skipping",
@@ -771,11 +713,11 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                             //
                             // The step still counts toward stride
                             // calibration below: those GPS-anchored windows
-                            // are exactly how stepLengthScale_ gets fitted,
+                            // are exactly how the stride scale gets fitted,
                             // so suppressing accumulation here would prevent
                             // PDR from ever becoming trustworthy for the gap
                             // it exists to cover.
-                            accumulatedRawStepLength_ += swingFactor;
+                            strideCalibrator_.addStepSwing(swingFactor);
                         } else {
                             Vector3 velocity = kalman_.velocity();
                             // Not gated in either branch below: PDR exists
@@ -834,7 +776,7 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                                 }
                             }
 
-                            accumulatedRawStepLength_ += swingFactor;
+                            strideCalibrator_.addStepSwing(swingFactor);
                         }
                     }
 
@@ -1007,7 +949,7 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                                 record.velocityHeadingRad =
                                     std::atan2(stateVelocity[0], stateVelocity[1]);
                             }
-                            record.stepLengthScale = stepLengthScale_;
+                            record.stepLengthScale = strideCalibrator_.scale();
                             record.baroActive = haveBaroCalibration_;
                             logger_.logFilterState(record);
                         }

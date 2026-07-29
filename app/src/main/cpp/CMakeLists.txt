@@ -23,6 +23,8 @@ add_library(filter_core STATIC
     heading_estimator.cpp
     data_logger.h
     data_logger.cpp
+    stride_calibrator.h
+    stride_calibrator.cpp
 )
 target_include_directories(filter_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(filter_core PRIVATE -O3 -Wall -Wextra)

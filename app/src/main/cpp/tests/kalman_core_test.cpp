@@ -18,6 +18,7 @@
 #include "../kalman_filter.h"
 #include "../magnetometer_calibrator.h"
 #include "../pdr_utils.h"
+#include "../stride_calibrator.h"
 
 namespace {
 
@@ -787,6 +788,151 @@ void testHeadingEstimatorResetClearsResolution() {
     }
 }
 
+// --- StrideCalibrator -------------------------------------------------
+
+// Walks a route made of straight legs joined by 90-degree corners, feeding
+// the calibrator fixes at roughly 1 Hz walking pace. `trueScale` is the
+// stride the walker actually has; the calibrator should recover it *without*
+// the route ever being a single straight line.
+void walkRoute(androidfilter::StrideCalibrator& calibrator, double trueScale,
+               double legLengthMeters, int legs, double endpointNoiseMeters = 0.0) {
+    const double kFixIntervalMeters = 1.4; // 1 Hz at walking pace
+    const double stepLength = androidfilter::StrideCalibrator::kStepLengthConstant * trueScale;
+    double east = 0.0, north = 0.0, headingRad = 0.0;
+    int fixIndex = 0;
+
+    auto noise = [&](int k) {
+        if (endpointNoiseMeters <= 0.0) return 0.0;
+        double s = std::sin(k * 12.9898) * 43758.5453;
+        return ((s - std::floor(s)) * 2.0 - 1.0) * endpointNoiseMeters;
+    };
+
+    for (int leg = 0; leg < legs; ++leg) {
+        for (double walked = 0.0; walked < legLengthMeters; walked += kFixIntervalMeters) {
+            east += kFixIntervalMeters * std::sin(headingRad);
+            north += kFixIntervalMeters * std::cos(headingRad);
+            // Swing factor for the steps covering this interval, at the
+            // walker's real stride. Unscaled, as pdr_utils reports it.
+            calibrator.addStepSwing(kFixIntervalMeters / stepLength);
+            ++fixIndex;
+            calibrator.onFix(east + noise(fixIndex), north + noise(fixIndex + 5000),
+                             /*horizontalAccuracyMeters=*/5.0, /*haveBearing=*/true, headingRad);
+        }
+        headingRad = androidfilter::wrapAngleToPi(headingRad + M_PI / 2.0); // corner
+    }
+}
+
+void testStrideCalibratorRecoversScaleOnARouteWithCorners() {
+    // The point of turn-bounded segmentation: no straight-line walking is
+    // required, so a route of 50 m legs joined by right angles must still
+    // recover the stride. Comparing straight-line displacement to path length
+    // over the whole route would understate it by ~29%.
+    for (double trueScale : {0.75, 1.0, 1.35}) {
+        androidfilter::StrideCalibrator calibrator;
+        walkRoute(calibrator, trueScale, /*legLengthMeters=*/50.0, /*legs=*/8);
+        if (!calibrator.calibrated()) {
+            std::fprintf(stderr, "FAIL: 400 m of walking did not reach calibration confidence\n");
+            ++gFailures;
+            continue;
+        }
+        expectNear(calibrator.scale(), trueScale, 0.10 * trueScale,
+                   "stride recovered from a route with 90-degree corners");
+    }
+}
+
+void testStrideCalibratorRecoversScaleOnShortLegs() {
+    // Small city blocks: 25 m legs turn far more often than they run, which
+    // is exactly the case a straightness requirement would have rejected
+    // outright.
+    androidfilter::StrideCalibrator calibrator;
+    walkRoute(calibrator, 1.25, /*legLengthMeters=*/25.0, /*legs=*/12);
+    if (!calibrator.calibrated()) {
+        std::fprintf(stderr, "FAIL: short-leg route never reached calibration confidence\n");
+        ++gFailures;
+        return;
+    }
+    expectNear(calibrator.scale(), 1.25, 0.15, "stride recovered from short legs with frequent turns");
+}
+
+void testStrideCalibratorToleratesNoisyEndpoints() {
+    androidfilter::StrideCalibrator calibrator;
+    walkRoute(calibrator, 1.2, 50.0, 10, /*endpointNoiseMeters=*/2.0);
+    if (!calibrator.calibrated()) {
+        std::fprintf(stderr, "FAIL: noisy route never reached calibration confidence\n");
+        ++gFailures;
+        return;
+    }
+    expectNear(calibrator.scale(), 1.2, 0.18, "stride recovered despite noisy endpoints");
+}
+
+void testStrideCalibratorStartsUncalibratedAtUnityScale() {
+    androidfilter::StrideCalibrator calibrator;
+    expectNear(calibrator.scale(), 1.0, 1e-9, "fresh calibrator uses the population default");
+    if (calibrator.calibrated()) {
+        std::fprintf(stderr, "FAIL: fresh calibrator claims to be calibrated\n");
+        ++gFailures;
+    }
+}
+
+void testStrideCalibratorIgnoresTooLittleWalking() {
+    // A single short segment is GPS noise, not evidence -- it must not move
+    // the scale, let alone claim confidence.
+    androidfilter::StrideCalibrator calibrator;
+    walkRoute(calibrator, 0.7, /*legLengthMeters=*/10.0, /*legs=*/1);
+    expectNear(calibrator.scale(), 1.0, 1e-9, "a too-short walk leaves the scale untouched");
+    if (calibrator.calibrated()) {
+        std::fprintf(stderr, "FAIL: claimed calibration from a 10 m walk\n");
+        ++gFailures;
+    }
+}
+
+void testStrideCalibratorRejectsInaccurateFixes() {
+    androidfilter::StrideCalibrator calibrator;
+    const double kFixIntervalMeters = 1.4;
+    double north = 0.0;
+    for (int i = 0; i < 400; ++i) {
+        north += kFixIntervalMeters;
+        calibrator.addStepSwing(kFixIntervalMeters / androidfilter::StrideCalibrator::kStepLengthConstant);
+        // Accuracy worse than the threshold: plausible-looking but useless.
+        calibrator.onFix(0.0, north, /*horizontalAccuracyMeters=*/40.0, true, 0.0);
+    }
+    if (calibrator.calibrated()) {
+        std::fprintf(stderr, "FAIL: calibrated from fixes too inaccurate to use\n");
+        ++gFailures;
+    }
+}
+
+void testStrideCalibratorSeedSurvivesAndIsRefinedNotReplaced() {
+    androidfilter::StrideCalibrator calibrator;
+    calibrator.seed(1.30, /*calibrated=*/true);
+    if (!calibrator.calibrated()) {
+        std::fprintf(stderr, "FAIL: seeded calibration did not report as calibrated\n");
+        ++gFailures;
+    }
+    expectNear(calibrator.scale(), 1.30, 1e-9, "seeded scale is used as-is");
+
+    // A modest amount of fresh walking at a different stride should pull the
+    // estimate, but not discard the seeded evidence outright.
+    walkRoute(calibrator, 1.0, 50.0, 2);
+    if (calibrator.scale() >= 1.30 || calibrator.scale() <= 1.0) {
+        std::fprintf(stderr,
+                     "FAIL: seeded scale should be refined toward new evidence, got %.3f\n",
+                     calibrator.scale());
+        ++gFailures;
+    }
+}
+
+void testStrideCalibratorSeedUncalibratedClearsEvidence() {
+    androidfilter::StrideCalibrator calibrator;
+    calibrator.seed(1.4, /*calibrated=*/false);
+    if (calibrator.calibrated()) {
+        std::fprintf(stderr, "FAIL: seeding an uncalibrated scale claimed calibration\n");
+        ++gFailures;
+    }
+    expectNear(calibrator.totalDistanceMeters(), 0.0, 1e-9,
+               "seeding uncalibrated carries no accumulated evidence");
+}
+
 // --- DataLogger -------------------------------------------------------
 
 const char* kLogTestDirectory = "/tmp/androidfilter_datalogger_test";
@@ -1031,6 +1177,14 @@ int main() {
     testHeadingEstimatorTracksATurn();
     testHeadingEstimatorNeedsAFullEnoughWindow();
     testHeadingEstimatorResetClearsResolution();
+    testStrideCalibratorRecoversScaleOnARouteWithCorners();
+    testStrideCalibratorRecoversScaleOnShortLegs();
+    testStrideCalibratorToleratesNoisyEndpoints();
+    testStrideCalibratorStartsUncalibratedAtUnityScale();
+    testStrideCalibratorIgnoresTooLittleWalking();
+    testStrideCalibratorRejectsInaccurateFixes();
+    testStrideCalibratorSeedSurvivesAndIsRefinedNotReplaced();
+    testStrideCalibratorSeedUncalibratedClearsEvidence();
     testDataLoggerWritesOnlyTheStreamsItWasAskedFor();
     testDataLoggerRejectsAnEmptyStreamMask();
     testDataLoggerDropsRowsWhenInactive();
