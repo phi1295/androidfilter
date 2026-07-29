@@ -61,6 +61,12 @@ struct FilterStateRecord {
     double velocityHeadingRad = 0.0;
     double stepLengthScale = 1.0;
     bool baroActive = false;
+    // Whether the accelerometer-variance test currently reports the device
+    // as stationary -- i.e. whether ZUPT is eligible to fire. Logged because
+    // "stopped but the filter still shows speed" is otherwise impossible to
+    // diagnose from the outside: it distinguishes "stationarity was never
+    // detected" from "it was detected and ZUPT still didn't hold velocity".
+    bool stationary = false;
 };
 
 // One GPS fix as handed to the filter, plus what the filter did with it.

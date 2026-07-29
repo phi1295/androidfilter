@@ -690,13 +690,23 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                             weinbergStepLengthMeters(swing, kWeinbergStepLengthConstant * strideCalibrator_.scale());
                         double impliedSpeed = stepLength / stepDt;
 
-                        if (impliedSpeed > kMaxPlausiblePdrSpeedMps) {
+                        if (isQuiescent) {
+                            // The accelerometer has been quiet enough for long
+                            // enough that the device is confirmed stationary,
+                            // so this "step" is a detector false positive --
+                            // handling the phone while standing still is
+                            // enough to produce them. Acting on it would
+                            // assert walking speed while the owner is
+                            // standing, which is exactly the "stopped but
+                            // still shows movement" failure. Drop it entirely,
+                            // including from stride calibration, where it
+                            // would contribute steps against no distance.
+                        } else if (impliedSpeed > kMaxPlausiblePdrSpeedMps) {
                             // Treat the whole step as a misfire: skip both
-                            // the velocity correction and the step-length
-                            // calibration accumulation below, since folding
-                            // a bad swing measurement into
-                            // a bad swing into the calibrator would also corrupt
-                            // GPS-anchored step-length calibration.
+                            // the velocity correction and the stride
+                            // calibration accumulation below, since folding a
+                            // bad swing into the calibrator would corrupt the
+                            // fitted stride too.
                             LOGW("PDR step implies %.2f m/s (swing=%.2fm/s^2, stepDt=%.2fs), exceeding the %.1f "
                                  "m/s plausibility ceiling; treating as a misfire and skipping",
                                  impliedSpeed, swing, stepDt, kMaxPlausiblePdrSpeedMps);
@@ -879,13 +889,27 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                                              kAccelBiasRandomWalkStdDev, kGravityMetersPerSecondSquared);
                         }
 
-                        bool recentStep = lastStepTimestampNs != 0 &&
-                            static_cast<double>(event.timestamp - lastStepTimestampNs) / 1e9 <
-                                kStationaryMinDurationSeconds;
                         bool zuptDue = lastZuptTimestampNs == 0 ||
                             static_cast<double>(event.timestamp - lastZuptTimestampNs) / 1e9 >= kZuptIntervalSeconds;
 
-                        if (quiescentLongEnough && !recentStep && zuptDue) {
+                        // Deliberately NOT also requiring "no recent step".
+                        // An earlier version blocked ZUPT for
+                        // kStationaryMinDurationSeconds after any step
+                        // detector event, which sounds prudent and is
+                        // actively harmful: step detectors chatter when a
+                        // phone is handled while its owner stands still, and
+                        // a single false-positive step every 0.75 s vetoed
+                        // ZUPT indefinitely -- velocity then never got zeroed
+                        // and integrated straight into position error.
+                        //
+                        // It was also redundant. Sustained low accelerometer
+                        // variance for kStationaryMinDurationSeconds cannot
+                        // coexist with walking, since a real stride produces
+                        // large swings well inside that window; the variance
+                        // test already excludes the case the step guard was
+                        // meant to catch, and does it from a signal that
+                        // can't false-positive the same way.
+                        if (quiescentLongEnough && zuptDue) {
                             // Not gated: ZUPT exists specifically to snap an
                             // already-diverged velocity estimate back to
                             // zero using independent evidence (confirmed
@@ -951,6 +975,7 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                             }
                             record.stepLengthScale = strideCalibrator_.scale();
                             record.baroActive = haveBaroCalibration_;
+                            record.stationary = quiescentLongEnough;
                             logger_.logFilterState(record);
                         }
                     }

@@ -98,6 +98,19 @@ frame, meters and m/s:
   ZUPT (a phone in a hand or pocket is never truly motionless mid-stride the
   way a shoe is during stance) -- it only catches the device actually
   stopping, not gait-cycle-level corrections while still walking.
+
+  Sustained low variance is treated as *sufficient* evidence on its own. An
+  earlier version additionally refused to fire for 0.75 s after any step
+  detector event, which sounds prudent and was actively harmful: step
+  detectors chatter when a phone is handled while its owner stands still, so
+  one false-positive step every 0.75 s vetoed ZUPT indefinitely -- velocity
+  never got zeroed and integrated straight into position error, which
+  presents as "I stopped but it still thinks I'm moving". It was redundant
+  too: variance that low for that long cannot coexist with walking, since a
+  real stride produces large swings well inside the window. For the same
+  reason a step detected *while* the device reads as stationary is now
+  discarded outright rather than driving PDR, since it can only be a false
+  positive.
 - **Step-based pedestrian dead reckoning (PDR)**: ZUPT covers being
   stopped; this covers the opposite case, actually walking/running without
   GPS, where unaided double-integration has *unbounded* speed/position
@@ -569,7 +582,7 @@ and a fixed schema, inside a per-session timestamped directory:
 | Pressure | `pressure.csv` | hPa |
 | Step detector | `step_detector.csv` | Timestamps only |
 | GPS fixes | `gps_fix.csv` | Including whether the outlier gate accepted each fix |
-| Filter state | `filter_state.csv` | Position/velocity/bias, computed lat/lon, gait vs velocity heading, stride scale |
+| Filter state | `filter_state.csv` | Position/velocity/bias, computed lat/lon, gait vs velocity heading, stride scale, stationary flag |
 
 All timestamps are `CLOCK_BOOTTIME` nanoseconds -- the same clock Android
 stamps sensor events with, and the one `SensorEngine` integrates against --
