@@ -101,6 +101,24 @@ constexpr double kPdrMinDirectionSpeedMps = 0.2; // below this, current velocity
 constexpr double kPdrSpeedRelativeStdDev = 0.20; // 20% of implied speed, 1-sigma -- uncalibrated step-length model
 constexpr double kPdrSpeedMinStdDev = 0.2; // m/s, floor for slow/short steps
 
+// Ceiling on how much a single PDR step may *rescale* the current velocity
+// (impliedSpeed / horizontalSpeed). Without this the ratio is unbounded:
+// a filter velocity that has sagged to just over kPdrMinDirectionSpeedMps
+// (0.2 m/s, common mid-GPS-gap) against a perfectly ordinary ~1.4 m/s
+// walking step gives a ~7x rescale. That takes the *direction* of a
+// near-stationary velocity estimate -- which at that magnitude is
+// essentially numerical noise, not a real bearing -- amplifies it to full
+// walking speed, and injects it as a tight measurement that predict() then
+// integrates every subsequent sample. The result is a large positional
+// excursion in an arbitrary direction: a jump, not drift.
+//
+// Note kMaxPlausiblePdrSpeedMps does NOT catch this case; the implied speed
+// is entirely plausible, it's the ratio against a collapsed estimate that
+// explodes. Clamping the rescale instead lets a genuinely-too-slow estimate
+// still converge upward, just over several steps rather than one violent
+// correction -- and a few steps at ~2 Hz is well under a second.
+constexpr double kMaxPdrVelocityRescaleFactor = 2.0;
+
 // Hard plausibility ceiling on PDR-implied speed (stepLength / stepDt),
 // independent of pdr_utils.cpp's own step-*length* clamp (0.2-2.0m): that
 // clamp alone doesn't bound speed, since a 2.0m clamped step length divided
@@ -552,11 +570,21 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                                 // Rescale the existing horizontal velocity to
                                 // the PDR-implied speed, keeping its
                                 // direction as-is (see the PDR comment block
-                                // above for why).
-                                double scale = impliedSpeed / horizontalSpeed;
+                                // above for why), but never by more than
+                                // kMaxPdrVelocityRescaleFactor in one step --
+                                // see that constant for why an unbounded
+                                // rescale produces position jumps rather than
+                                // the correction it intends.
+                                double scale = std::min(impliedSpeed / horizontalSpeed,
+                                                        kMaxPdrVelocityRescaleFactor);
                                 Vector3 pdrVelocity{velocity[0] * scale, velocity[1] * scale, velocity[2]};
+                                // Sized against the speed actually being
+                                // asserted, not the raw implied speed, so a
+                                // clamped (partial) correction doesn't claim
+                                // more confidence than it's entitled to.
+                                double appliedSpeed = horizontalSpeed * scale;
                                 double speedStd =
-                                    std::max(kPdrSpeedMinStdDev, impliedSpeed * kPdrSpeedRelativeStdDev);
+                                    std::max(kPdrSpeedMinStdDev, appliedSpeed * kPdrSpeedRelativeStdDev);
                                 // Not gated: PDR exists specifically to
                                 // correct an already-diverged dead-reckoned
                                 // speed during a GPS gap, so rejecting a

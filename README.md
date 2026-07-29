@@ -137,6 +137,22 @@ frame, meters and m/s:
   ceiling (`kMaxPlausiblePdrSpeedMps`) before applying it, and skips the
   whole step (both the velocity update and the step-length calibration
   accumulation) if it's exceeded, logging the rejection.
+- **PDR velocity-rescale ceiling**: separately from the implied-speed
+  ceiling above, the *ratio* by which one step may rescale the current
+  velocity is capped (`kMaxPdrVelocityRescaleFactor`). PDR keeps the
+  existing velocity's direction and rescales its magnitude, so if the
+  filter's speed estimate has sagged to just above the 0.2 m/s
+  direction-trust floor, an ordinary ~1.4 m/s walking step implies a ~7x
+  rescale -- taking the direction of a near-stationary estimate (numerical
+  noise at that magnitude, not a real bearing), amplifying it to full
+  walking speed, and asserting it confidently. That produces a large
+  positional excursion in an arbitrary direction: a *jump*, not drift, and
+  it's reachable with GPS off entirely. The implied-speed ceiling does not
+  catch this, since the implied speed itself is perfectly ordinary -- it's
+  the ratio against a collapsed estimate that explodes. Capping the rescale
+  lets a genuinely-too-slow estimate still converge upward over a few steps
+  (well under a second at walking cadence) instead of in one violent
+  correction.
 - **Barometer (where present)**: pressure readings give a precise *relative*
   altitude -- a decent MEMS barometer resolves well under a meter of change
   -- but their absolute value drifts with local weather (a passing pressure
