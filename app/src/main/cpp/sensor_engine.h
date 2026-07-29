@@ -52,6 +52,34 @@ struct EngineSnapshot {
     bool baroActive = false;
 };
 
+// Internal state exposed purely for diagnosis. Deliberately separate from
+// EngineSnapshot (and from the AIDL PositionUpdate): none of this belongs in
+// the cross-process API that other apps consume, but without it, symptoms
+// like "it says I'm moving while I'm standing still" are impossible to
+// attribute -- the question is whether stationarity was detected at all,
+// whether ZUPT then fired, or whether something downstream undid it, and
+// from the outside those look identical.
+struct EngineDiagnostics {
+    // Current rolling variance of |accel| and the threshold it is tested
+    // against, so "why isn't it detecting me as stationary" is answerable by
+    // reading two numbers rather than by inference.
+    double accelVariance = 0.0;
+    double stationaryVarianceThreshold = 0.0;
+    bool stationary = false;
+
+    // Seconds since ZUPT last fired, or -1 if it never has this session.
+    double secondsSinceZupt = -1.0;
+    // Seconds since a step detector event, or -1 if none.
+    double secondsSinceStep = -1.0;
+    // Speed the most recent GPS fix reported, or -1 if none/absent.
+    double lastGpsSpeedMps = -1.0;
+    // Whether PDR's velocity correction is currently standing down for GPS.
+    bool pdrSuppressed = false;
+    // Measured accelerometer sample interval, to confirm the IMU is actually
+    // delivering at the rate the variance estimator assumes.
+    double accelSampleIntervalSeconds = 0.0;
+};
+
 // Owns the sensor read loop, attitude estimate, and position Kalman filter.
 //
 // IMU reads and the filter's predict step run on a single dedicated,
@@ -114,6 +142,9 @@ public:
                   bool hasVerticalAccuracy, float verticalAccuracyMeters);
 
     EngineSnapshot snapshot() const;
+
+    // Internal state for diagnosis only -- see EngineDiagnostics.
+    EngineDiagnostics diagnostics() const;
 
     // Stride calibration, exposed so it can outlive the process. Fitting
     // stepLengthScale_ needs GPS-confirmed walking, so re-deriving it from
@@ -184,6 +215,19 @@ private:
     // stride_calibrator.h). Fed swing factors by the step handler and GPS
     // fixes by onGpsFix, both under mutex_.
     StrideCalibrator strideCalibrator_;
+
+    // Diagnostic mirrors of state that otherwise lives only as locals on the
+    // sensor thread. Written there under mutex_ and read by diagnostics();
+    // they exist so the stationary-detection path can be observed from
+    // outside the process rather than reasoned about.
+    double diagAccelVariance_ = 0.0;
+    bool diagStationary_ = false;
+    double diagAccelSampleIntervalSeconds_ = 0.0;
+    int64_t diagLastZuptNs_ = 0;
+    int64_t diagLastStepNs_ = 0;
+    int64_t diagNowNs_ = 0;
+    double diagLastGpsSpeedMps_ = -1.0;
+    bool diagPdrSuppressed_ = false;
 
     // Timestamp (CLOCK_BOOTTIME, matching sensor event timestamps) of the
     // last GPS position fix that was both accurate and accepted by the

@@ -73,6 +73,34 @@ Java_com_androidfilter_app_NativeEngine_nativeOnGpsFix(
                        hasVerticalAccuracy == JNI_TRUE, verticalAccuracyMeters);
 }
 
+// Returns internal diagnostic state as
+// [accelVariance, stationaryVarianceThreshold, stationary(0/1),
+//  secondsSinceZupt, secondsSinceStep, lastGpsSpeedMps, pdrSuppressed(0/1),
+//  accelSampleIntervalSeconds].
+// Deliberately not part of PositionUpdate: this is for diagnosing this app,
+// not for the cross-process API other apps consume.
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_com_androidfilter_app_NativeEngine_nativeGetDiagnostics(JNIEnv* env, jobject /*thiz*/) {
+    androidfilter::EngineDiagnostics d;
+    {
+        std::lock_guard<std::mutex> lock(gEngineMutex);
+        if (gEngine) d = gEngine->diagnostics();
+    }
+    double values[8] = {
+        d.accelVariance,
+        d.stationaryVarianceThreshold,
+        d.stationary ? 1.0 : 0.0,
+        d.secondsSinceZupt,
+        d.secondsSinceStep,
+        d.lastGpsSpeedMps,
+        d.pdrSuppressed ? 1.0 : 0.0,
+        d.accelSampleIntervalSeconds,
+    };
+    jdoubleArray result = env->NewDoubleArray(8);
+    env->SetDoubleArrayRegion(result, 0, 8, values);
+    return result;
+}
+
 // Seeds the stride calibration learned in a previous session, so PDR doesn't
 // re-pay the uncalibrated penalty every time the process restarts. Safe to
 // call before or after the engine starts; a no-op if it isn't running.

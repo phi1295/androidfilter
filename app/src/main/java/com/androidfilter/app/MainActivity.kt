@@ -306,7 +306,8 @@ class MainActivity : AppCompatActivity() {
                 update.horizontalSpeedMps,
                 update.positionUncertaintyMeters,
                 getString(if (update.baroActive) R.string.altitude_source_baro else R.string.altitude_source_gps),
-            ) + "\n" + gnssStatusLine(this, update) + "\n" + strideCalibrationLine()
+            ) + "\n" + gnssStatusLine(this, update) + "\n" + strideCalibrationLine() +
+                "\n" + diagnosticsLine()
         } else {
             // Before the first fix there is nothing to report but the
             // acquisition status -- which is the whole point of showing it,
@@ -314,6 +315,28 @@ class MainActivity : AppCompatActivity() {
             // indistinguishable from a hang.
             getString(R.string.waiting_for_gps_fix) + "\n" + gnssStatusLine(this, update)
         }
+    }
+
+    /**
+     * Shows the stationary-detection chain directly, because "it says I'm
+     * moving while I'm standing still" cannot be attributed from the outside:
+     * whether stationarity was never detected, or was detected and ZUPT
+     * still failed to hold velocity, look identical. Reading `var` against
+     * `thr` answers the first question, and `zupt` (seconds since it last
+     * fired) answers the second.
+     */
+    private fun diagnosticsLine(): String {
+        val d = NativeEngine.nativeGetDiagnostics()
+        if (d.size < 8) return ""
+        val stationary = if (d[2] != 0.0) "STILL" else "moving"
+        val zupt = if (d[3] < 0) "never" else String.format("%.1fs", d[3])
+        val step = if (d[4] < 0) "never" else String.format("%.1fs", d[4])
+        val gpsSpeed = if (d[5] < 0) "n/a" else String.format("%.2f", d[5])
+        val pdr = if (d[6] != 0.0) "suppressed" else "active"
+        return "var %.3f/%.2f %s  zupt %s  step %s  gpsSpd %s  pdr %s  imu %.0fHz".format(
+            d[0], d[1], stationary, zupt, step, gpsSpeed, pdr,
+            if (d[7] > 0) 1.0 / d[7] else 0.0,
+        )
     }
 
     /**

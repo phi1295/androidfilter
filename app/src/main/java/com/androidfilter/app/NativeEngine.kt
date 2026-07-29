@@ -56,6 +56,21 @@ object NativeEngine {
     )
 
     /**
+     * Internal state for diagnosis, as
+     * [accelVariance, stationaryVarianceThreshold, stationary(0/1),
+     *  secondsSinceZupt, secondsSinceStep, lastGpsSpeedMps,
+     *  pdrSuppressed(0/1), accelSampleIntervalSeconds].
+     *
+     * Deliberately outside [PositionUpdate] and the AIDL surface: this exists
+     * to explain *this* app's behaviour, not to be consumed by other apps.
+     * Symptoms like "it shows velocity while I'm standing still" are
+     * otherwise unattributable -- whether stationarity was never detected,
+     * or was detected and ZUPT still didn't hold, look identical from
+     * outside.
+     */
+    external fun nativeGetDiagnostics(): DoubleArray
+
+    /**
      * Seeds the stride calibration learned in a previous session. Fitting it
      * requires GPS-confirmed walking, so without this every session restarts
      * from the population-average stride -- the dominant GPS-free error term

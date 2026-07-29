@@ -394,6 +394,8 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
         }
     }
 
+    diagLastGpsSpeedMps_ = hasSpeed ? static_cast<double>(speedMetersPerSecond) : -1.0;
+
     if (hasSpeed && hasBearing) {
         double bearingRad = bearingDeg * M_PI / 180.0;
         // Android bearing is degrees clockwise from true north -> ENU velocity.
@@ -484,6 +486,27 @@ Vector3 SensorEngine::pdrVelocityStdDev(double speedMps) const {
     // Vertical is left effectively unconstrained: a step model says nothing
     // about vertical speed, so claiming any knowledge of it would be false.
     return {speedStd, speedStd, 50.0};
+}
+
+EngineDiagnostics SensorEngine::diagnostics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    EngineDiagnostics d;
+    d.accelVariance = diagAccelVariance_;
+    d.stationaryVarianceThreshold = kStationaryVarianceThreshold;
+    d.stationary = diagStationary_;
+    d.accelSampleIntervalSeconds = diagAccelSampleIntervalSeconds_;
+    d.lastGpsSpeedMps = diagLastGpsSpeedMps_;
+    d.pdrSuppressed = diagPdrSuppressed_;
+    // Ages are measured against the newest accelerometer timestamp rather
+    // than a fresh clock read, so they stay on the same timeline as the
+    // events themselves even if the sensor thread has stalled.
+    d.secondsSinceZupt = (diagLastZuptNs_ == 0 || diagNowNs_ == 0)
+        ? -1.0
+        : static_cast<double>(diagNowNs_ - diagLastZuptNs_) / 1e9;
+    d.secondsSinceStep = (diagLastStepNs_ == 0 || diagNowNs_ == 0)
+        ? -1.0
+        : static_cast<double>(diagNowNs_ - diagLastStepNs_) / 1e9;
+    return d;
 }
 
 bool SensorEngine::startLogging(const std::string& sessionDirectory, uint32_t streamMask) {
@@ -685,6 +708,7 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                 }
                 case ASENSOR_TYPE_STEP_DETECTOR: {
                     logger_.logEvent(kLogStepDetector, event.timestamp);
+                    diagLastStepNs_ = event.timestamp;
                     double stepDt = lastStepTimestampNs == 0
                         ? 0.0
                         : static_cast<double>(event.timestamp - lastStepTimestampNs) / 1e9;
@@ -723,6 +747,7 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                                    static_cast<double>(event.timestamp - lastGoodGpsFixNs_) / 1e9 <
                                        kPdrSuppressionAfterGpsSeconds &&
                                    !strideCalibrator_.calibrated()) {
+                            diagPdrSuppressed_ = true;
                             // GPS is present and PDR has not yet earned the
                             // right to argue with it. Whether to defer turns
                             // on how trustworthy PDR is, not on GPS being
@@ -742,6 +767,7 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                             // to cover.
                             strideCalibrator_.addStepSwing(swingFactor);
                         } else {
+                            diagPdrSuppressed_ = false;
                             Vector3 velocity = kalman_.velocity();
                             // Not gated in either branch below: PDR exists
                             // specifically to correct an already-diverged
@@ -861,6 +887,16 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                             kStationaryMinDurationSeconds;
                     isQuiescent = quiescentLongEnough; // read by the GYROSCOPE case for ZARU
 
+                    // Mirror the stationary-detection inputs for diagnostics().
+                    // These are the numbers that answer "why isn't ZUPT
+                    // firing", which is otherwise unanswerable from outside.
+                    diagAccelVariance_ = variance;
+                    diagStationary_ = quiescentLongEnough;
+                    diagNowNs_ = event.timestamp;
+                    if (varianceDt > 0.0 && varianceDt < kMaxPlausibleDtSeconds) {
+                        diagAccelSampleIntervalSeconds_ = varianceDt;
+                    }
+
                     if (haveState_) {
                         // Only for the PDR window below: kalman_.predict() now
                         // does its own rotation/gravity-removal internally,
@@ -934,6 +970,7 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                                 {kZuptVelocityStdDev, kZuptVelocityStdDev, kZuptVelocityStdDev},
                                 /*gate=*/false);
                             lastZuptTimestampNs = event.timestamp;
+                            diagLastZuptNs_ = event.timestamp;
                         }
 
                         // Fused output, throttled -- see
