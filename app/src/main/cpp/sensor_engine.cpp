@@ -182,12 +182,33 @@ constexpr double kGpsHeadingCorrectionGain = 0.3; // fraction of the discrepancy
 // before trusting the comparison, since a short window is dominated by GPS
 // noise; only resets the checkpoint after actually calibrating, so a
 // too-small window just keeps accumulating instead of restarting.
-constexpr double kMinCalibrationWindowDistanceMeters = 20.0;
+//
+// The window must also be reasonably STRAIGHT. The GPS side of the ratio is a
+// straight-line displacement from the checkpoint, while the PDR side is an
+// accumulated path length, so any turning within the window makes the two
+// incommensurable and biases the fitted stride *downwards* -- walking an
+// L-shape (50 m north then 50 m east) covers 100 m of path but only 71 m of
+// displacement, which would shrink the stride estimate by 29%. Total absolute
+// heading change over the window is accumulated from GPS course-over-ground
+// and the window is abandoned once it exceeds kMaxCalibrationWindowTurnRad,
+// rather than quietly calibrating on a ratio that means nothing.
+//
+// The distance floor is also generous relative to GPS noise: over a 50 m
+// baseline two fixes accurate to ~5 m give roughly a 14% distance error,
+// which the calibration gain then smooths across windows. A 20 m window
+// would be nearer 35% -- enough noise to make the "calibrated" scale wander
+// as much as the population default it replaces.
+constexpr double kMinCalibrationWindowDistanceMeters = 50.0;
 constexpr double kMinCalibrationWindowStepSum = 15.0; // accumulated (unscaled) swing factor, not a step count
-constexpr double kMaxHorizontalAccuracyForStepCalibrationMeters = 20.0;
+constexpr double kMaxHorizontalAccuracyForStepCalibrationMeters = 15.0;
+constexpr double kMaxCalibrationWindowTurnRad = 0.6; // ~35 degrees of total turning
 constexpr double kStepLengthCalibrationGain = 0.3; // per qualifying window, not a full snap
 constexpr double kMinStepLengthScale = 0.5;
 constexpr double kMaxStepLengthScale = 2.0;
+// Consecutive successful windows before the scale is treated as genuinely
+// fitted (and PDR is allowed to advertise its tighter uncertainty). One
+// window can be a fluke of GPS noise; agreement across several is evidence.
+constexpr int kCalibrationWindowsForConfidence = 2;
 
 // GPS position outlier gating. KalmanFilter9D::updatePosition rejects a fix
 // whose Mahalanobis distance from the current estimate is implausibly large
@@ -321,6 +342,31 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
     // kMinCalibrationWindowDistanceMeters comment above for why a window
     // has to qualify before this fires, and why the checkpoint only resets
     // on success.
+    // Accumulate how much the direction of travel has turned within the
+    // current window, from GPS course-over-ground (only meaningful while
+    // actually moving). See kMaxCalibrationWindowTurnRad for why a window
+    // that turns much is unusable rather than merely less accurate.
+    if (hasBearing && hasSpeed && speedMetersPerSecond >= kMinGpsSpeedForHeadingCorrectionMps) {
+        double bearingRadNow = bearingDeg * M_PI / 180.0;
+        if (haveCalibrationWindowBearing_) {
+            calibrationWindowTotalTurnRad_ +=
+                std::fabs(wrapAngleToPi(bearingRadNow - calibrationWindowLastBearingRad_));
+        }
+        calibrationWindowLastBearingRad_ = bearingRadNow;
+        haveCalibrationWindowBearing_ = true;
+    }
+
+    // Restarts the calibration window here and now, discarding whatever was
+    // accumulated. Used both after a successful fit and when a window turns
+    // out to be unusable.
+    auto restartCalibrationWindow = [&]() {
+        stepCalibrationCheckpointPosition_ = {local.east, local.north, local.up};
+        haveStepCalibrationCheckpoint_ = true;
+        accumulatedRawStepLength_ = 0.0;
+        calibrationWindowTotalTurnRad_ = 0.0;
+        haveCalibrationWindowBearing_ = false;
+    };
+
     if (haveStepCalibrationCheckpoint_) {
         double dx = local.east - stepCalibrationCheckpointPosition_[0];
         double dy = local.north - stepCalibrationCheckpointPosition_[1];
@@ -328,21 +374,30 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
         double pdrDistanceAtCurrentScale =
             accumulatedRawStepLength_ * kWeinbergStepLengthConstant * stepLengthScale_;
 
-        bool windowQualifies = horiz < kMaxHorizontalAccuracyForStepCalibrationMeters &&
-            gpsDistanceMeters >= kMinCalibrationWindowDistanceMeters &&
-            accumulatedRawStepLength_ >= kMinCalibrationWindowStepSum;
-        if (windowQualifies && pdrDistanceAtCurrentScale > 1e-6) {
+        if (calibrationWindowTotalTurnRad_ > kMaxCalibrationWindowTurnRad) {
+            // Too much turning for a straight-line displacement to stand in
+            // for distance walked. Start a fresh window rather than fitting
+            // the stride to a ratio that understates it.
+            restartCalibrationWindow();
+        } else if (horiz < kMaxHorizontalAccuracyForStepCalibrationMeters &&
+                   gpsDistanceMeters >= kMinCalibrationWindowDistanceMeters &&
+                   accumulatedRawStepLength_ >= kMinCalibrationWindowStepSum &&
+                   pdrDistanceAtCurrentScale > 1e-6) {
             double impliedScale = stepLengthScale_ * (gpsDistanceMeters / pdrDistanceAtCurrentScale);
             double blended = stepLengthScale_ + kStepLengthCalibrationGain * (impliedScale - stepLengthScale_);
             stepLengthScale_ = std::clamp(blended, kMinStepLengthScale, kMaxStepLengthScale);
 
-            stepCalibrationCheckpointPosition_ = {local.east, local.north, local.up};
-            accumulatedRawStepLength_ = 0.0;
-            haveCalibratedStepLength_ = true;
+            ++successfulCalibrationWindows_;
+            if (successfulCalibrationWindows_ >= kCalibrationWindowsForConfidence) {
+                haveCalibratedStepLength_ = true;
+            }
+            restartCalibrationWindow();
         }
+        // Otherwise the window simply hasn't qualified yet -- keep
+        // accumulating rather than restarting, so slow walking or sparse
+        // fixes still eventually produce a usable window.
     } else {
-        stepCalibrationCheckpointPosition_ = {local.east, local.north, local.up};
-        haveStepCalibrationCheckpoint_ = true;
+        restartCalibrationWindow();
     }
 
     // Recorded for the GPS log below, so post-processing can tell an
@@ -449,6 +504,26 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
         record.acceptedByGate = gateAccepted;
         logger_.logGpsFix(record);
     }
+}
+
+void SensorEngine::seedStepLengthCalibration(double scale, bool calibrated) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stepLengthScale_ = std::clamp(scale, kMinStepLengthScale, kMaxStepLengthScale);
+    haveCalibratedStepLength_ = calibrated;
+    // A seeded scale counts as already-confident, so a restart mid-walk
+    // doesn't drop back to the wide uncalibrated uncertainty while it
+    // re-earns windows it has effectively already earned.
+    successfulCalibrationWindows_ = calibrated ? kCalibrationWindowsForConfidence : 0;
+}
+
+double SensorEngine::stepLengthScale() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stepLengthScale_;
+}
+
+bool SensorEngine::haveStepLengthCalibration() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return haveCalibratedStepLength_;
 }
 
 Vector3 SensorEngine::pdrVelocityStdDev(double speedMps) const {

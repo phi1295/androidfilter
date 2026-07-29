@@ -56,6 +56,21 @@ object NativeEngine {
     )
 
     /**
+     * Seeds the stride calibration learned in a previous session. Fitting it
+     * requires GPS-confirmed walking, so without this every session restarts
+     * from the population-average stride -- the dominant GPS-free error term
+     * (a 30%-off stride costs roughly 100 m over a four-minute gap, versus
+     * about 2 m calibrated).
+     *
+     * [calibrated] must reflect whether the scale was genuinely fitted, not
+     * merely stored: it also decides how much uncertainty PDR advertises.
+     */
+    external fun nativeSeedStepLengthCalibration(scale: Double, calibrated: Boolean)
+
+    /** Returns [stepLengthScale, calibrated(0/1)] for persisting. */
+    external fun nativeGetStepLengthCalibration(): DoubleArray
+
+    /**
      * A recordable data stream. [bit] must stay in sync with
      * androidfilter::LogStream in data_logger.h; the mask passed to
      * [nativeStartLogging] is the bitwise-or of the selected streams' bits.

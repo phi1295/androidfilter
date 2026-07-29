@@ -306,13 +306,31 @@ class MainActivity : AppCompatActivity() {
                 update.horizontalSpeedMps,
                 update.positionUncertaintyMeters,
                 getString(if (update.baroActive) R.string.altitude_source_baro else R.string.altitude_source_gps),
-            ) + "\n" + gnssStatusLine(this, update)
+            ) + "\n" + gnssStatusLine(this, update) + "\n" + strideCalibrationLine()
         } else {
             // Before the first fix there is nothing to report but the
             // acquisition status -- which is the whole point of showing it,
             // since a cold start can otherwise sit here for minutes looking
             // indistinguishable from a hang.
             getString(R.string.waiting_for_gps_fix) + "\n" + gnssStatusLine(this, update)
+        }
+    }
+
+    /**
+     * Reports whether PDR's stride has been fitted to this user yet. Worth
+     * showing prominently because it's the dominant GPS-free error term:
+     * walking into a GPS gap uncalibrated costs roughly 100 m over four
+     * minutes, versus a couple of metres calibrated. Reads through JNI rather
+     * than from [PositionUpdate] so it stays out of the cross-process API,
+     * which external consumers have no use for.
+     */
+    private fun strideCalibrationLine(): String {
+        val calibration = NativeEngine.nativeGetStepLengthCalibration()
+        if (calibration.size < 2) return ""
+        return if (calibration[1] != 0.0) {
+            getString(R.string.stride_calibrated_format, calibration[0])
+        } else {
+            getString(R.string.stride_uncalibrated)
         }
     }
 

@@ -46,6 +46,13 @@ class DeadReckoningService : Service() {
         }
     }
 
+    private val strideSaveRunnable = object : Runnable {
+        override fun run() {
+            persistStrideCalibration()
+            pushHandler.postDelayed(this, STRIDE_SAVE_INTERVAL_MS)
+        }
+    }
+
     private val binder = object : IDeadReckoningService.Stub() {
         override fun registerListener(listener: IPositionUpdateListener) {
             listeners.register(listener)
@@ -70,9 +77,18 @@ class DeadReckoningService : Service() {
             val attitudeSource = resolveAttitudeSource(intent)
             val started = NativeEngine.nativeStart(packageName, attitudeSource.nativeValue)
             if (started) {
+                // Carry forward the stride fitted in an earlier session
+                // before any stepping happens, so PDR is trustworthy from
+                // the first stride rather than after the next 50 m of
+                // GPS-confirmed walking (see StrideCalibration).
+                NativeEngine.nativeSeedStepLengthCalibration(
+                    StrideCalibration.scale(this),
+                    StrideCalibration.isCalibrated(this),
+                )
                 locationBridge.start()
                 running = true
                 pushHandler.post(pushRunnable)
+                pushHandler.postDelayed(strideSaveRunnable, STRIDE_SAVE_INTERVAL_MS)
             } else {
                 stopSelf()
             }
@@ -84,13 +100,31 @@ class DeadReckoningService : Service() {
 
     override fun onDestroy() {
         pushHandler.removeCallbacks(pushRunnable)
+        pushHandler.removeCallbacks(strideSaveRunnable)
         listeners.kill()
         if (running) {
+            // Save before nativeStop tears the engine down, or a stride
+            // fitted during this session is lost.
+            persistStrideCalibration()
             locationBridge.stop()
             NativeEngine.nativeStop()
             running = false
         }
         super.onDestroy()
+    }
+
+    /**
+     * Copies the engine's current stride calibration into persistent storage.
+     * Also called periodically rather than only at shutdown, since a
+     * foreground service is routinely killed outright (memory pressure, force
+     * stop, battery) without onDestroy ever running -- and losing a stride
+     * that took 50 m of GPS walking to fit is exactly what persistence is
+     * meant to prevent.
+     */
+    private fun persistStrideCalibration() {
+        val calibration = NativeEngine.nativeGetStepLengthCalibration()
+        if (calibration.size < 2) return
+        StrideCalibration.save(this, calibration[0], calibration[1] != 0.0)
     }
 
     /**
@@ -182,6 +216,11 @@ class DeadReckoningService : Service() {
         // cheap over binder IPC, well above the ~1 Hz rate GPS actually
         // corrects the filter at.
         private const val PUSH_INTERVAL_MS = 75L
+
+        // Stride calibration changes at most once per qualifying ~50 m
+        // window, so saving every 30 s is far more often than it can change
+        // while still bounding what a sudden process kill can lose.
+        private const val STRIDE_SAVE_INTERVAL_MS = 30_000L
 
         /** Optional int extra (an [NativeEngine.AttitudeSource.nativeValue]) on the start Intent. */
         const val EXTRA_ATTITUDE_SOURCE = "com.androidfilter.app.extra.ATTITUDE_SOURCE"

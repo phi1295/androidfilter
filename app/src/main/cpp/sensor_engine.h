@@ -114,6 +114,20 @@ public:
 
     EngineSnapshot snapshot() const;
 
+    // Stride calibration, exposed so it can outlive the process. Fitting
+    // stepLengthScale_ needs GPS-confirmed walking, so re-deriving it from
+    // scratch every session means every session re-pays the uncalibrated
+    // penalty -- which is the dominant GPS-free error term (a 30%-off stride
+    // costs ~100 m over a 4-minute gap, versus ~2 m calibrated). The Kotlin
+    // layer persists these and seeds them back in via seedStepLengthCalibration.
+    //
+    // `calibrated` carries whether the scale was actually fitted rather than
+    // left at the population default, since that also decides how much
+    // uncertainty PDR advertises.
+    void seedStepLengthCalibration(double scale, bool calibrated);
+    double stepLengthScale() const;
+    bool haveStepLengthCalibration() const;
+
     // Starts recording the selected streams (a bitmask of LogStream values)
     // as CSV files in `sessionDirectory`, which is created if needed.
     // Returns false if the directory or files can't be opened, or if no
@@ -169,10 +183,19 @@ private:
     double accumulatedRawStepLength_ = 0.0;
     bool haveStepCalibrationCheckpoint_ = false;
     Vector3 stepCalibrationCheckpointPosition_{};
-    // False until stepLengthScale_ has actually been fitted against GPS at
-    // least once; while false, PDR must advertise much wider speed
-    // uncertainty, since it is running on a population-average stride.
+    // False until stepLengthScale_ has actually been fitted against GPS
+    // enough times to be trusted; while false, PDR must advertise much wider
+    // speed uncertainty, since it is running on a population-average stride.
     bool haveCalibratedStepLength_ = false;
+    int successfulCalibrationWindows_ = 0;
+
+    // Straightness tracking for the current calibration window. The GPS side
+    // of the calibration ratio is a straight-line displacement while the PDR
+    // side is a path length, so a window containing much turning compares two
+    // different quantities -- see kMaxCalibrationWindowTurnRad.
+    bool haveCalibrationWindowBearing_ = false;
+    double calibrationWindowLastBearingRad_ = 0.0;
+    double calibrationWindowTotalTurnRad_ = 0.0;
 
     // Timestamp (CLOCK_BOOTTIME, matching sensor event timestamps) of the
     // last GPS position fix that was both accurate and accepted by the

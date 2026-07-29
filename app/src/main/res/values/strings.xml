@@ -28,6 +28,8 @@
     <string name="map_waiting_for_fix">Waiting for a GPS fix to anchor the filter…</string>
     <string name="map_coordinate_format">%1$.6f, %2$.6f  (±%3$.1f m)</string>
     <string name="map_recenter">Recenter</string>
+    <string name="stride_calibrated_format">stride: calibrated (x%1$.2f)</string>
+    <string name="stride_uncalibrated">stride: NOT calibrated — walk ~50 m straight with GPS before testing offline</string>
     <string name="gnss_provider_disabled">GPS is turned off in system settings</string>
     <string name="gnss_satellites_format">sats: %1$d/%2$d used</string>
     <string name="gnss_no_fix_yet">no fix yet</string>

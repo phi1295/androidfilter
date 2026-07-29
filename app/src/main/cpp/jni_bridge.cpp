@@ -73,6 +73,34 @@ Java_com_androidfilter_app_NativeEngine_nativeOnGpsFix(
                        hasVerticalAccuracy == JNI_TRUE, verticalAccuracyMeters);
 }
 
+// Seeds the stride calibration learned in a previous session, so PDR doesn't
+// re-pay the uncalibrated penalty every time the process restarts. Safe to
+// call before or after the engine starts; a no-op if it isn't running.
+extern "C" JNIEXPORT void JNICALL
+Java_com_androidfilter_app_NativeEngine_nativeSeedStepLengthCalibration(
+    JNIEnv* /*env*/, jobject /*thiz*/, jdouble scale, jboolean calibrated) {
+    std::lock_guard<std::mutex> lock(gEngineMutex);
+    if (gEngine) gEngine->seedStepLengthCalibration(scale, calibrated == JNI_TRUE);
+}
+
+// Returns [stepLengthScale, calibrated(0/1)] so the Kotlin layer can persist
+// both in one call rather than racing two separate reads.
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_com_androidfilter_app_NativeEngine_nativeGetStepLengthCalibration(
+    JNIEnv* env, jobject /*thiz*/) {
+    double values[2] = {1.0, 0.0};
+    {
+        std::lock_guard<std::mutex> lock(gEngineMutex);
+        if (gEngine) {
+            values[0] = gEngine->stepLengthScale();
+            values[1] = gEngine->haveStepLengthCalibration() ? 1.0 : 0.0;
+        }
+    }
+    jdoubleArray result = env->NewDoubleArray(2);
+    env->SetDoubleArrayRegion(result, 0, 2, values);
+    return result;
+}
+
 // Starts a logging session writing one CSV per selected stream into
 // `sessionDirectory`. `streamMask` is a bitmask of androidfilter::LogStream
 // values -- see NativeEngine.LogStream on the Kotlin side, which must stay

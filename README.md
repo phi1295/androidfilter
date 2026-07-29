@@ -152,8 +152,7 @@ frame, meters and m/s:
   honest but does very little on its own -- a systematic error applied
   hundreds of times converges to itself almost regardless of the covariance
   claimed for it. **Getting the stride calibrated is the single highest-value
-  thing for GPS-free accuracy**, which needs at least ~20 m of GPS-confirmed
-  walking before the gap starts.
+  thing for GPS-free accuracy** -- see "Keeping the stride calibrated" below.
 - **PDR implied-speed plausibility ceiling**: `pdr_utils.cpp`'s clamp
   bounds step *length* (0.2-2.0m), but that alone doesn't bound implied
   *speed* -- the 2.0m ceiling divided by the shortest accepted step
@@ -509,6 +508,41 @@ computed natively (`geo_utils::toGeodetic`, the algebraic inverse of the
 the current local ENU offset, and are only meaningful when `originValid` is
 true.
 
+### Keeping the stride calibrated
+
+Because stride calibration dominates GPS-free error, three things exist to
+make it happen correctly and then stay happened:
+
+- **Straightness requirement.** The GPS side of the calibration ratio is a
+  straight-line displacement from the window's checkpoint, while the PDR side
+  is an accumulated *path length*. Turning within the window compares two
+  different quantities and biases the fitted stride downwards -- an L-shaped
+  50 m + 50 m walk covers 100 m of path but only 71 m of displacement, which
+  would shrink the estimate by 29%. Total absolute heading change is now
+  accumulated from GPS course-over-ground, and a window that turns more than
+  `kMaxCalibrationWindowTurnRad` (~35°) is abandoned and restarted rather than
+  fitted.
+- **A window long enough to beat GPS noise.** Two fixes accurate to ~5 m over
+  a 50 m baseline give roughly a 14% distance error; over the previous 20 m
+  floor it was nearer 35% -- enough noise that the "calibrated" scale wandered
+  about as much as the population default it replaced. The floor is now 50 m,
+  and `kCalibrationWindowsForConfidence` consecutive successful windows are
+  required before the scale counts as genuinely fitted, since one window can
+  be a fluke of GPS noise while agreement across several is evidence.
+- **Persistence across sessions.** `StrideCalibration.kt` stores the fitted
+  scale in `SharedPreferences`; `DeadReckoningService` seeds it into the
+  engine before any stepping happens, and saves it every 30 s as well as at
+  shutdown -- a foreground service is routinely killed outright (memory
+  pressure, force stop) without `onDestroy` ever running. Without this, every
+  restart re-paid the uncalibrated penalty in full no matter how much walking
+  had already been done. Only genuinely calibrated values are written back, so
+  a partially-converged scale from a session that never completed enough
+  windows can't masquerade as a fitted one later.
+
+The main screen shows the current state (`stride: calibrated (x1.08)`, or
+`stride: NOT calibrated`), so it's possible to tell *before* starting a
+GPS-free test whether PDR is actually ready for it.
+
 ### Data logging for offline analysis
 
 Most of the constants in `sensor_engine.cpp` are documented estimates rather
@@ -652,6 +686,7 @@ app/src/main/java/com/androidfilter/app/
   DeadReckoningService.kt     foreground service; owns the native engine; AIDL server
   BootReceiver.kt             restarts tracking after reboot/update if it was left on
   TrackingPreferences.kt      persists the user's on/off intent for BootReceiver
+  StrideCalibration.kt        persists the GPS-fitted stride scale across sessions
   MainActivity.kt             demo UI; binds to the service like any external client would
   MapActivity.kt              OSMDroid test map; plots live lat/lon from the service
   GnssStatusText.kt           formats GNSS acquisition status for the UI
