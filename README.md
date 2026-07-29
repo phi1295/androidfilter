@@ -381,27 +381,36 @@ right.
 ## Running persistently, across reboots
 
 Tracking is meant to behave like an always-on system service rather than
-something tied to `MainActivity` being open: `TrackingPreferences`
-(`TrackingPreferences.kt`) persists a single on/off flag that `MainActivity`
-sets on the Start/Stop buttons, and `BootReceiver` (`BootReceiver.kt`) reads
-it on `BOOT_COMPLETED` (also `MY_PACKAGE_REPLACED`, so an app update doesn't
-silently leave tracking off) to restart `DeadReckoningService` without ever
-needing `MainActivity` to be opened. `MainActivity.onCreate` checks the same
-flag and re-binds (starting the service too, if it somehow isn't already
-running) so the UI reflects reality whether *it* or `BootReceiver` was
-responsible for the service currently running.
+something tied to `MainActivity` being open. `MainActivity.onCreate` starts
+it on every fresh launch (binding to the already-running service if
+`BootReceiver` got there first, so the UI reflects reality either way), and
+`BootReceiver` (`BootReceiver.kt`) restarts `DeadReckoningService` on
+`BOOT_COMPLETED` -- and on `MY_PACKAGE_REPLACED`, so an app update doesn't
+silently leave tracking off -- without `MainActivity` ever being opened.
+`TrackingPreferences` (`TrackingPreferences.kt`) persists the on/off flag
+that `BootReceiver` consults, written whenever the user taps Start/Stop.
 
-The flag defaults to *on*, so a fresh install starts tracking the first
-time `MainActivity` is opened -- no Start tap required, just the permission
-prompt that implies -- and Start/Stop become a pause/resume control on top
-of that default rather than a gate you have to open every session.
-Explicitly stopping sets the flag to off, so it stays off across future
-launches and reboots until Start is tapped again; tapping Start (or
-granting the permission prompt on first launch) sets it back to on. If location
-permission has been revoked since the flag was last set to on,
-`BootReceiver` silently does nothing (a background receiver has no UI to
-re-request a permission from); open the app and tap Start again in that
-case. Pair this with the battery-optimization exemption above for the
+Startup and reboot are deliberately separate questions. **Opening the app
+always starts tracking**, unconditionally -- it does not consult the flag,
+because gating startup on it meant a single Stop press persisted across every
+later launch and left the app parked on "Not tracking". The flag's only job
+is telling `BootReceiver` whether to bring tracking up after a reboot, so an
+explicit Stop still survives a restart of the device; it defaults to on, so a
+device that reboots before the app has ever been opened still comes up
+tracking. Stop therefore stops tracking now and keeps it stopped across a
+reboot, but reopening the app starts it again.
+
+Only location permission gates any of this. `POST_NOTIFICATIONS` is
+requested alongside it but never blocks tracking -- denying it only hides the
+foreground-service notification. (An earlier version decided success by
+looking up `ACCESS_FINE_LOCATION` in the permission-result map; since only
+*missing* permissions are requested, a device with location already granted
+and notifications not returned no entry for location, which read as a denial
+and silently prevented tracking from ever starting.) If location permission
+has been revoked, `BootReceiver` silently does nothing -- a background
+receiver has no UI to re-request a permission from -- so opening the app is
+what recovers it, and the screen says so explicitly rather than appearing
+stuck. Pair this with the battery-optimization exemption above for the
 closest this app gets to genuine "runs unattended in the background
 indefinitely" behavior without root: it's still an ordinary app process
 (subject to the OS killing it under memory pressure, `START_STICKY`

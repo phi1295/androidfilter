@@ -3,17 +3,19 @@ package com.androidfilter.app
 import android.content.Context
 
 /**
- * Persists whether the user wants tracking running -- the "on/off switch"
- * that survives reboots and process death, independent of whether
- * [DeadReckoningService] happens to be running right now. [BootReceiver]
- * reads this to decide whether to auto-start after a reboot; [MainActivity]
- * writes it whenever the user taps Start/Stop, and also reads it on launch
- * to auto-start immediately rather than waiting for a Start tap.
+ * Persists whether tracking should come back on its own after a reboot.
+ * [BootReceiver] is the only reader: [MainActivity] writes this whenever the
+ * user taps Start/Stop, so an explicit Stop survives a restart of the device.
  *
- * Defaults to *on* (see [isEnabled]) so a fresh install starts tracking the
- * first time the app is opened (once the permission prompt that triggers is
- * granted) without any button press -- Start/Stop become a way to pause and
- * resume that default-on state, not a gate the user has to open every time.
+ * Deliberately *not* consulted by [MainActivity] on launch. Tracking is
+ * meant to be always-on, so opening the app starts it unconditionally;
+ * gating that on this flag meant one Stop press persisted across every
+ * future launch, leaving the app parked on "Not tracking" until the user
+ * pressed Start again. Startup and reboot are different questions, and this
+ * flag only answers the second.
+ *
+ * Defaults to *on* (see [isEnabled]) so a device that reboots before the app
+ * has ever been opened still comes up tracking.
  *
  * Deliberately not tied to whether the service is currently alive: that's
  * runtime state that resets on every process death, while this is the

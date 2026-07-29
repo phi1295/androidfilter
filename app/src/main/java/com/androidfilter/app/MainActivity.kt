@@ -153,12 +153,20 @@ class MainActivity : AppCompatActivity() {
 
         applySustainedPerformanceMode()
 
-        // Reflects the persisted on/off intent (see TrackingPreferences) --
-        // covers both "BootReceiver already started it, just bind and show
-        // it as running" and "somehow it's not actually running, start it"
-        // with the same idempotent path requestPermissionsAndStart already
-        // uses for the Start button.
-        if (TrackingPreferences.isEnabled(this)) {
+        // Tracking is meant to be always-on, so a fresh launch starts it
+        // unconditionally rather than deferring to TrackingPreferences.
+        // Honouring that flag here meant a single Stop press persisted
+        // across every future launch, leaving the app sitting on "Not
+        // tracking" indefinitely -- the flag's job is to tell BootReceiver
+        // whether to come up after a reboot, not to gate the app's own
+        // startup.
+        //
+        // Idempotent when the service is already running (e.g. BootReceiver
+        // started it): startTracking just binds to it. The savedInstanceState
+        // guard keeps a configuration change -- rotation, theme switch --
+        // from restarting tracking the user deliberately stopped a moment
+        // ago, since that isn't a fresh launch.
+        if (savedInstanceState == null) {
             requestPermissionsAndStart()
         }
     }
