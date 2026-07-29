@@ -127,6 +127,13 @@ public:
 private:
     void threadMain(std::string packageName, AttitudeSource attitudeSource);
 
+    // Measurement noise for a PDR velocity update asserting `speedMps`.
+    // Widens substantially until stepLengthScale_ has been fitted against
+    // GPS, since an uncalibrated population-average stride can be wrong by
+    // tens of percent and claiming otherwise drags the solution off. Must be
+    // called with mutex_ held (it reads haveCalibratedStepLength_).
+    Vector3 pdrVelocityStdDev(double speedMps) const;
+
     std::thread thread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stopRequested_{false};
@@ -162,6 +169,16 @@ private:
     double accumulatedRawStepLength_ = 0.0;
     bool haveStepCalibrationCheckpoint_ = false;
     Vector3 stepCalibrationCheckpointPosition_{};
+    // False until stepLengthScale_ has actually been fitted against GPS at
+    // least once; while false, PDR must advertise much wider speed
+    // uncertainty, since it is running on a population-average stride.
+    bool haveCalibratedStepLength_ = false;
+
+    // Timestamp (CLOCK_BOOTTIME, matching sensor event timestamps) of the
+    // last GPS position fix that was both accurate and accepted by the
+    // outlier gate. PDR defers to GPS while this is recent -- see
+    // kPdrSuppressionAfterGpsSeconds.
+    int64_t lastGoodGpsFixNs_ = 0;
 
     // GPS position outlier gating (see onGpsFix). Counts consecutive fixes
     // KalmanFilter9D::updatePosition has rejected as statistically

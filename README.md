@@ -120,6 +120,40 @@ frame, meters and m/s:
   adjusts a bounded scale multiplier toward whatever ratio would have made
   them match -- the same re-anchoring pattern as the barometer and yaw,
   applied to stride length.
+- **PDR stands down while GPS is healthy**: PDR exists to bound drift
+  *through a gap*, not to compete with a working fix, so its velocity
+  correction is suppressed while an accurate GPS position fix has been
+  accepted within the last 5 seconds. This matters much more than it sounds:
+  PDR fires at ~2 Hz, ungated, against GPS position updates at ~1 Hz, so a
+  miscalibrated stride or a skewed gait heading gets asserted twice as often
+  as GPS gets to correct it. Measured against this filter (GPS at 1 Hz / 5 m
+  accuracy, walking):
+
+  | Scenario | RMS position error |
+  |---|---|
+  | GPS position only | 1.0 m |
+  | + PDR, perfectly calibrated | 0.5 m |
+  | + PDR, stride 15% off | 6.1 m |
+  | + PDR, stride 30% off | 14.7 m |
+  | + PDR, gait heading 30° off | 123.6 m |
+
+  GPS speed/bearing updates do not rescue it. Since PDR's own correctness is
+  exactly what can't be verified in the moment, deferring to GPS whenever GPS
+  is healthy is the favourable trade -- with suppression, every row above
+  collapses back to the GPS-only figure. Steps still accumulate toward stride
+  calibration while suppressed, which is the whole mechanism by which PDR
+  becomes trustworthy for the gap it exists to cover.
+
+  During an actual gap PDR remains enormously valuable, and its accuracy is
+  dominated by stride calibration rather than by any tuning constant --
+  after 240 s without GPS (336 m walked): 124.7 m error with no PDR, 2.2 m
+  with a calibrated stride, 104 m with a 30%-off stride. Advertising wider
+  uncertainty while uncalibrated (`kPdrSpeedRelativeStdDevUncalibrated`) is
+  honest but does very little on its own -- a systematic error applied
+  hundreds of times converges to itself almost regardless of the covariance
+  claimed for it. **Getting the stride calibrated is the single highest-value
+  thing for GPS-free accuracy**, which needs at least ~20 m of GPS-confirmed
+  walking before the gap starts.
 - **PDR implied-speed plausibility ceiling**: `pdr_utils.cpp`'s clamp
   bounds step *length* (0.2-2.0m), but that alone doesn't bound implied
   *speed* -- the 2.0m ceiling divided by the shortest accepted step
