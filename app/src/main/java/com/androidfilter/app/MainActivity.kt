@@ -14,6 +14,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.RemoteException
+import android.os.SystemClock
 import android.provider.Settings
 import android.widget.Button
 import android.widget.TextView
@@ -41,12 +42,44 @@ class MainActivity : AppCompatActivity() {
     private var service: IDeadReckoningService? = null
     private var bound = false
 
+    /** Whether tracking has been asked for, regardless of whether it's working yet. */
+    private var trackingRequested = false
+    /** Set when the location permission request comes back denied. */
+    private var permissionDenied = false
+
+    /**
+     * The newest update received, and when. Both are needed to distinguish
+     * "no update has ever arrived" (service never started, or bind failed)
+     * from "updates were arriving and have stopped" -- previously the screen
+     * simply kept displaying whatever it last rendered, so both looked
+     * identical to a working app that happened to be waiting on GPS.
+     */
+    private var latestUpdate: PositionUpdate? = null
+    private var latestUpdateAtElapsedRealtime = 0L
+
     private val uiHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * Re-renders on a timer rather than only on incoming updates, so the
+     * screen still reports the truth when *no* updates are arriving -- which
+     * is exactly the case that previously left stale layout defaults on
+     * screen with no way to tell the app apart from a hung one.
+     */
+    private val uiRefreshRunnable = object : Runnable {
+        override fun run() {
+            renderUiState()
+            uiHandler.postDelayed(this, UI_REFRESH_INTERVAL_MS)
+        }
+    }
 
     private val positionListener = object : IPositionUpdateListener.Stub() {
         override fun onPositionUpdate(update: PositionUpdate) {
             // AIDL callbacks land on a Binder thread, not the main thread.
-            uiHandler.post { renderState(update) }
+            uiHandler.post {
+                latestUpdate = update
+                latestUpdateAtElapsedRealtime = SystemClock.elapsedRealtime()
+                renderUiState()
+            }
         }
     }
 
@@ -65,17 +98,41 @@ class MainActivity : AppCompatActivity() {
         override fun onServiceDisconnected(name: ComponentName?) {
             service = null
             bound = false
+            renderUiState()
         }
     }
 
     private val permissionLauncher =
-        registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()) { grants ->
-            if (grants[Manifest.permission.ACCESS_FINE_LOCATION] == true) {
+        registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()) { _ ->
+            // Re-check the real permission state instead of reading the
+            // result map. The map only contains permissions that were
+            // actually *requested*, and requestPermissionsAndStart only
+            // requests the missing ones -- so on Android 13+ with location
+            // already granted and POST_NOTIFICATIONS missing, the map has no
+            // location entry at all. Keying off it treated that as a denial
+            // and silently refused to start tracking, with the UI left
+            // reading "Stopped".
+            //
+            // POST_NOTIFICATIONS is deliberately not required: denying it
+            // only hides the foreground-service notification, it does not
+            // stop the service from running.
+            if (hasLocationPermission()) {
+                permissionDenied = false
                 startTracking()
             } else {
+                // Recorded rather than only toasted: a toast is gone in
+                // seconds, and this is the state most likely to look like
+                // the app is simply stuck.
+                permissionDenied = true
+                trackingRequested = false
                 Toast.makeText(this, R.string.location_permission_required, Toast.LENGTH_LONG).show()
+                renderUiState()
             }
         }
+
+    private fun hasLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -106,40 +163,69 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Permission may have been granted from system settings while we were
+        // away, which nothing else would notice.
+        if (permissionDenied && hasLocationPermission()) permissionDenied = false
+        renderUiState()
+        uiHandler.post(uiRefreshRunnable)
+    }
+
+    override fun onPause() {
+        uiHandler.removeCallbacks(uiRefreshRunnable)
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        uiHandler.removeCallbacks(uiRefreshRunnable)
         unbindIfNeeded()
         super.onDestroy()
     }
 
     private fun requestPermissionsAndStart() {
-        val required = mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            required += Manifest.permission.POST_NOTIFICATIONS
+        val missing = mutableListOf<String>()
+        if (!hasLocationPermission()) missing += Manifest.permission.ACCESS_FINE_LOCATION
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            missing += Manifest.permission.POST_NOTIFICATIONS
         }
-        val missing = required.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (missing.isEmpty()) {
-            startTracking()
-        } else {
-            permissionLauncher.launch(missing.toTypedArray())
-        }
+
+        // Location is the only permission tracking actually depends on, so
+        // start the moment it's held. POST_NOTIFICATIONS only controls
+        // whether the foreground-service notification is visible; blocking
+        // the start on its dialog would stall tracking for no functional
+        // reason (and, before the launcher callback was fixed, silently
+        // prevented it entirely).
+        if (hasLocationPermission()) startTracking()
+        if (missing.isNotEmpty()) permissionLauncher.launch(missing.toTypedArray())
     }
 
     private fun startTracking() {
+        // Idempotent: requestPermissionsAndStart may start tracking and then
+        // have its permission callback arrive and try again.
+        if (trackingRequested) {
+            renderUiState()
+            return
+        }
         val intent = Intent(this, DeadReckoningService::class.java)
         ContextCompat.startForegroundService(this, intent)
         bindService(intent, connection, Context.BIND_AUTO_CREATE)
-        statusText.setText(R.string.status_tracking)
+        trackingRequested = true
         TrackingPreferences.setEnabled(this, true)
+        renderUiState()
     }
 
     private fun stopTracking() {
         unbindIfNeeded()
         stopService(Intent(this, DeadReckoningService::class.java))
-        statusText.setText(R.string.status_stopped)
-        positionText.text = ""
+        trackingRequested = false
+        latestUpdate = null
+        latestUpdateAtElapsedRealtime = 0L
         TrackingPreferences.setEnabled(this, false)
+        renderUiState()
     }
 
     private fun unbindIfNeeded() {
@@ -154,7 +240,55 @@ class MainActivity : AppCompatActivity() {
         service = null
     }
 
-    private fun renderState(update: PositionUpdate) {
+    /**
+     * Renders whatever is actually true right now, in priority order, so no
+     * state is ever silent. Every branch here was previously reachable while
+     * the screen showed nothing but its layout defaults ("Stopped" plus a
+     * GPS-waiting message), which made a permission problem, a failed
+     * service start, and a genuine cold-start GPS wait all look identical.
+     */
+    private fun renderUiState() {
+        val update = latestUpdate
+
+        // 1. Permission missing: nothing else can proceed, and this is the
+        //    one state the user has to leave the app to resolve.
+        if (permissionDenied || !hasLocationPermission()) {
+            statusText.setText(R.string.status_permission_required)
+            positionText.setText(R.string.position_permission_required)
+            return
+        }
+
+        // 2. Not tracking. Say so plainly rather than implying a GPS wait.
+        if (!trackingRequested) {
+            statusText.setText(R.string.status_stopped)
+            positionText.setText(R.string.position_not_tracking)
+            return
+        }
+
+        // 3. Tracking requested, but no update has ever arrived: the service
+        //    is still starting, or failed to. Distinguished by how long it
+        //    has been -- a healthy service pushes every ~75ms.
+        if (update == null) {
+            statusText.setText(R.string.status_starting)
+            positionText.setText(
+                if (bound) R.string.position_waiting_for_first_update
+                else R.string.position_connecting_to_service
+            )
+            return
+        }
+
+        // 4. Updates arrived but have gone stale: the service died or was
+        //    stopped from elsewhere. Previously this just froze the last
+        //    reading on screen indefinitely.
+        val ageMs = SystemClock.elapsedRealtime() - latestUpdateAtElapsedRealtime
+        if (ageMs > STALE_UPDATE_THRESHOLD_MS) {
+            statusText.setText(R.string.status_stalled)
+            positionText.text = getString(R.string.position_updates_stopped, ageMs / 1000.0)
+            return
+        }
+
+        // 5. Running normally.
+        statusText.setText(R.string.status_tracking)
         positionText.text = if (update.valid) {
             getString(
                 R.string.position_format,
@@ -198,5 +332,14 @@ class MainActivity : AppCompatActivity() {
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         if (!powerManager.isSustainedPerformanceModeSupported) return
         window.setSustainedPerformanceMode(true)
+    }
+
+    companion object {
+        /** Fast enough to feel live, far slower than the service's ~13 Hz push. */
+        private const val UI_REFRESH_INTERVAL_MS = 500L
+
+        // Several multiples of the service's 75 ms push interval, so ordinary
+        // scheduling jitter never trips the "updates stopped" state.
+        private const val STALE_UPDATE_THRESHOLD_MS = 3000L
     }
 }

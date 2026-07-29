@@ -3,6 +3,14 @@
     <string name="app_name">AndroidFilter</string>
     <string name="status_stopped">Stopped</string>
     <string name="status_tracking">Tracking</string>
+    <string name="status_starting">Starting…</string>
+    <string name="status_stalled">Not responding</string>
+    <string name="status_permission_required">Location permission required</string>
+    <string name="position_not_tracking">Not tracking. Press Start Tracking to begin.</string>
+    <string name="position_permission_required">Grant location permission to this app in Settings → Apps → AndroidFilter → Permissions, then press Start Tracking.</string>
+    <string name="position_connecting_to_service">Connecting to the tracking service…</string>
+    <string name="position_waiting_for_first_update">Connected. Waiting for the sensor engine to report…</string>
+    <string name="position_updates_stopped">No update for %1$.0fs — the tracking service may have stopped. Try Stop then Start Tracking.</string>
     <string name="waiting_for_gps_fix">Waiting for a GPS fix to anchor the filter…</string>
     <string name="start_tracking">Start Tracking</string>
     <string name="stop_tracking">Stop Tracking</string>

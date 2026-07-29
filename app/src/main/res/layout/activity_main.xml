@@ -13,11 +13,15 @@
         android:textAppearance="?android:attr/textAppearanceMedium"
         android:paddingBottom="16dp" />
 
+    <!-- Deliberately NOT defaulted to the GPS-waiting message: that implied
+         the filter was waiting on a fix even before tracking had started,
+         which is the one state it cannot be in. MainActivity replaces this
+         immediately in onResume. -->
     <TextView
         android:id="@+id/positionText"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="@string/waiting_for_gps_fix"
+        android:text="@string/position_not_tracking"
         android:fontFamily="monospace"
         android:paddingBottom="24dp" />
 
