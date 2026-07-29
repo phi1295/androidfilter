@@ -546,7 +546,14 @@ EngineDiagnostics SensorEngine::diagnostics() const {
     d.stationary = diagStationary_;
     d.accelSampleIntervalSeconds = diagAccelSampleIntervalSeconds_;
     d.lastGpsSpeedMps = diagLastGpsSpeedMps_;
-    d.pdrSuppressed = diagPdrSuppressed_;
+    // Evaluated live rather than latched during step handling. Written only
+    // when a step is processed, it went stale exactly when it was most worth
+    // reading -- standing still produces no steps, so the flag would report
+    // whatever an earlier walk had left behind.
+    d.pdrSuppressed = lastGoodGpsFixNs_ != 0 && diagNowNs_ != 0 &&
+        static_cast<double>(diagNowNs_ - lastGoodGpsFixNs_) / 1e9 <
+            kPdrSuppressionAfterGpsSeconds &&
+        !strideCalibrator_.calibrated();
     // Ages are measured against the newest accelerometer timestamp rather
     // than a fresh clock read, so they stay on the same timeline as the
     // events themselves even if the sensor thread has stalled.
@@ -801,7 +808,6 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                                    static_cast<double>(event.timestamp - lastGoodGpsFixNs_) / 1e9 <
                                        kPdrSuppressionAfterGpsSeconds &&
                                    !strideCalibrator_.calibrated()) {
-                            diagPdrSuppressed_ = true;
                             // GPS is present and PDR has not yet earned the
                             // right to argue with it. Whether to defer turns
                             // on how trustworthy PDR is, not on GPS being
@@ -821,7 +827,6 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                             // to cover.
                             strideCalibrator_.addStepSwing(swingFactor);
                         } else {
-                            diagPdrSuppressed_ = false;
                             Vector3 velocity = kalman_.velocity();
                             // Not gated in either branch below: PDR exists
                             // specifically to correct an already-diverged

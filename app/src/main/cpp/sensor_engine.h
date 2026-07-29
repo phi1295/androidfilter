@@ -227,7 +227,6 @@ private:
     int64_t diagLastStepNs_ = 0;
     int64_t diagNowNs_ = 0;
     double diagLastGpsSpeedMps_ = -1.0;
-    bool diagPdrSuppressed_ = false;
 
     // GPS-authoritative reporting. The *internal* filter state is left
     // untouched -- it still fuses normally, and is what feeds the stride
