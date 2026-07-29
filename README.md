@@ -106,12 +106,10 @@ frame, meters and m/s:
   min/max vertical world-frame acceleration seen since the previous step
   (`pdr_utils.cpp`, unit-tested standalone) -- divided by the step interval
   to get an implied walking speed, applied as a Kalman velocity
-  pseudo-measurement. Deliberately corrects *speed only, not direction*:
-  heading already self-corrects continuously from the attitude source
-  (gravity + magnetometer, or the platform fusion) regardless of GPS, so
-  PDR doesn't need to touch it -- it only rescales the existing horizontal
-  velocity vector to the step-implied speed, and skips entirely while
-  current speed is too low (< 0.2 m/s) for its direction to mean anything.
+  pseudo-measurement. PDR supplies the *magnitude*; the direction it's
+  applied along comes from `HeadingEstimator` (see "Gait-derived travel
+  heading" below), so the correction is built entirely from evidence
+  independent of the drifting velocity estimate it's correcting.
   This turns the unbounded quadratic-in-time error of pure double
   integration into something closer to linear-in-distance-walked. The
   population-average step-length constant (`kWeinbergStepLengthConstant =
@@ -137,6 +135,34 @@ frame, meters and m/s:
   ceiling (`kMaxPlausiblePdrSpeedMps`) before applying it, and skips the
   whole step (both the velocity update and the step-length calibration
   accumulation) if it's exceeded, logging the rejection.
+- **Gait-derived travel heading**: PDR sets the *magnitude* of horizontal
+  velocity, but something has to supply its *direction*. Originally that was
+  the filter's own velocity vector (PDR rescaled it in place, preserving
+  direction) -- which during a GPS gap is a positive feedback loop: whatever
+  heading error the velocity has drifted into gets reasserted, confidently
+  and at full walking speed, on every single step. `HeadingEstimator`
+  (`heading_estimator.cpp`) breaks that loop by deriving direction from an
+  independent signal: a sliding-window PCA over *world-frame* horizontal
+  acceleration, whose dominant axis aligns with the direction of travel
+  (a walking body accelerates and decelerates fore-aft far more than
+  laterally). Running the PCA in world frame -- the samples are rotated
+  through the attitude estimate before they arrive -- means device pose
+  never enters the result, so the estimate survives the phone being
+  pocketed, rotated, or carried at an angle, which is what rules out simply
+  using the device's own forward axis. Heading accuracy then rests on the
+  attitude estimate's yaw (compass / platform rotation vector) rather than
+  on accumulated velocity drift.
+
+  PCA recovers an axis, not a direction, so the 180-degree ambiguity is
+  resolved from GPS course-over-ground when available
+  (`observeReferenceCourse`, same speed gate as the yaw recalibration) or
+  from continuity with the previously resolved heading; until one of those
+  exists the estimator reports nothing rather than risk being exactly
+  backwards, and PDR falls back to the (rescale-capped) velocity-direction
+  path. Known limits, all covered by tests: it needs a few steps of history
+  so sharp turns lag slightly, it produces nothing while standing still
+  since there's no gait to read, and it assumes body motion equals travel,
+  so an escalator or vehicle carrying a still walker isn't described.
 - **PDR velocity-rescale ceiling**: separately from the implied-speed
   ceiling above, the *ratio* by which one step may rescale the current
   velocity is capped (`kMaxPdrVelocityRescaleFactor`). PDR keeps the
@@ -476,7 +502,7 @@ full Android build:
 cd app/src/main/cpp
 g++ -std=c++17 -O2 -Wall -Wextra \
   tests/kalman_core_test.cpp kalman_filter.cpp attitude_estimator.cpp geo_utils.cpp pdr_utils.cpp \
-  magnetometer_calibrator.cpp \
+  magnetometer_calibrator.cpp heading_estimator.cpp \
   -o /tmp/kalman_core_test
 /tmp/kalman_core_test
 ```
@@ -491,6 +517,7 @@ app/src/main/cpp/
   geo_utils.{h,cpp}       lat/lon <-> local ENU meters, barometric pressure <-> altitude
   pdr_utils.{h,cpp}       Weinberg step-length model for step-based dead reckoning
   magnetometer_calibrator.{h,cpp}  opportunistic hard-iron magnetometer calibration
+  heading_estimator.{h,cpp}  gait-derived direction of travel (PCA on horizontal accel)
   realtime_thread.{h,cpp} best-effort thread priority elevation
   sensor_engine.{h,cpp}   NDK sensor read loop, owns the filter + attitude estimator
   jni_bridge.cpp          JNI entry points called from NativeEngine.kt

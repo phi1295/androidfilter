@@ -10,6 +10,7 @@
 
 #include "../attitude_estimator.h"
 #include "../geo_utils.h"
+#include "../heading_estimator.h"
 #include "../kalman_filter.h"
 #include "../magnetometer_calibrator.h"
 #include "../pdr_utils.h"
@@ -23,6 +24,38 @@ void expectNear(double actual, double expected, double tolerance, const char* wh
         std::fprintf(stderr, "FAIL: %s -- expected %.6f, got %.6f (tolerance %.6f)\n",
                      what, expected, actual, tolerance);
         ++gFailures;
+    }
+}
+
+// Compares two angles modulo a full turn, so a result of -179 degrees
+// matches an expectation of +181 rather than reading as a 360-degree miss.
+void expectAngleNear(double actualRad, double expectedRad, double toleranceRad, const char* what) {
+    double delta = androidfilter::wrapAngleToPi(actualRad - expectedRad);
+    if (std::fabs(delta) > toleranceRad) {
+        std::fprintf(stderr, "FAIL: %s -- expected %.4f rad, got %.4f rad (off by %.4f, tolerance %.4f)\n",
+                     what, expectedRad, actualRad, delta, toleranceRad);
+        ++gFailures;
+    }
+}
+
+// Synthesizes world-frame horizontal acceleration for a walker travelling
+// along `headingRad`: a strong fore-aft oscillation along the direction of
+// travel (the gait signal HeadingEstimator's PCA is meant to find) plus a
+// weaker, out-of-phase lateral component (body sway), which is what makes
+// the covariance anisotropic in the first place.
+void feedSyntheticWalk(androidfilter::HeadingEstimator& estimator, double headingRad, int samples,
+                       double alongAmplitude = 2.0, double lateralAmplitude = 0.2) {
+    double alongEast = std::sin(headingRad);
+    double alongNorth = std::cos(headingRad);
+    double lateralEast = std::cos(headingRad);
+    double lateralNorth = -std::sin(headingRad);
+
+    for (int i = 0; i < samples; ++i) {
+        double phase = 2.0 * M_PI * static_cast<double>(i) / 20.0; // ~20 samples per stride
+        double along = alongAmplitude * std::sin(phase);
+        double lateral = lateralAmplitude * std::sin(2.0 * phase + 0.7);
+        estimator.addSample(along * alongEast + lateral * lateralEast,
+                            along * alongNorth + lateral * lateralNorth);
     }
 }
 
@@ -609,6 +642,147 @@ void testWeinbergStepLengthHandlesNegativeSwingGracefully() {
     expectNear(result, 0.2, 1e-9, "weinberg step length floor for negative input");
 }
 
+void testHeadingEstimatorRecoversSyntheticWalkDirection() {
+    androidfilter::HeadingEstimator estimator(64);
+    const double trueHeading = M_PI / 4.0; // 45 degrees, northeast
+    estimator.observeReferenceCourse(trueHeading);
+    feedSyntheticWalk(estimator, trueHeading, 64);
+
+    double heading = 0.0;
+    if (!estimator.computeHeading(heading)) {
+        std::fprintf(stderr, "FAIL: no heading from a clean synthetic walk\n");
+        ++gFailures;
+        return;
+    }
+    expectAngleNear(heading, trueHeading, 0.05, "heading recovered from synthetic walk");
+}
+
+void testHeadingEstimatorReportsNothingWithoutAReferenceCourse() {
+    // PCA yields an axis, not a direction. With nothing to disambiguate
+    // against, reporting a heading risks being exactly 180 degrees wrong,
+    // so the estimator must decline instead of guessing.
+    androidfilter::HeadingEstimator estimator(64);
+    feedSyntheticWalk(estimator, M_PI / 4.0, 64);
+
+    double heading = 0.0;
+    if (estimator.computeHeading(heading)) {
+        std::fprintf(stderr, "FAIL: produced a heading despite an unresolved 180-degree ambiguity\n");
+        ++gFailures;
+    }
+}
+
+void testHeadingEstimatorResolvesAmbiguityFromReferenceCourse() {
+    // Identical gait samples, but a reference course pointing the opposite
+    // way down the same axis must yield the opposite heading -- this is
+    // exactly the ambiguity the reference exists to resolve.
+    const double walkHeading = M_PI / 4.0;
+    const double oppositeHeading = androidfilter::wrapAngleToPi(walkHeading + M_PI);
+
+    androidfilter::HeadingEstimator forward(64);
+    forward.observeReferenceCourse(walkHeading);
+    feedSyntheticWalk(forward, walkHeading, 64);
+
+    androidfilter::HeadingEstimator backward(64);
+    backward.observeReferenceCourse(oppositeHeading);
+    feedSyntheticWalk(backward, walkHeading, 64);
+
+    double forwardHeading = 0.0;
+    double backwardHeading = 0.0;
+    if (!forward.computeHeading(forwardHeading) || !backward.computeHeading(backwardHeading)) {
+        std::fprintf(stderr, "FAIL: ambiguity-resolution setup produced no heading\n");
+        ++gFailures;
+        return;
+    }
+    expectAngleNear(forwardHeading, walkHeading, 0.05, "reference course resolves axis forward");
+    expectAngleNear(backwardHeading, oppositeHeading, 0.05, "reference course resolves axis backward");
+}
+
+void testHeadingEstimatorRejectsIsotropicMotion() {
+    // Equal along-track and lateral amplitude means no dominant axis, so
+    // any "direction" read out of it would be arbitrary. Covers riding in a
+    // vehicle, fidgeting, and similar non-gait motion.
+    androidfilter::HeadingEstimator estimator(64);
+    estimator.observeReferenceCourse(0.0);
+    feedSyntheticWalk(estimator, 0.0, 64, /*alongAmplitude=*/2.0, /*lateralAmplitude=*/2.0);
+
+    double heading = 0.0;
+    if (estimator.computeHeading(heading)) {
+        std::fprintf(stderr, "FAIL: produced a heading from isotropic (directionless) motion\n");
+        ++gFailures;
+    }
+}
+
+void testHeadingEstimatorRejectsStandingStill() {
+    // Sensor noise while stationary is small and near-isotropic; it must not
+    // be mistaken for a gait signal.
+    androidfilter::HeadingEstimator estimator(64);
+    estimator.observeReferenceCourse(0.0);
+    feedSyntheticWalk(estimator, 0.0, 64, /*alongAmplitude=*/0.05, /*lateralAmplitude=*/0.005);
+
+    double heading = 0.0;
+    if (estimator.computeHeading(heading)) {
+        std::fprintf(stderr, "FAIL: produced a heading while effectively stationary\n");
+        ++gFailures;
+    }
+}
+
+void testHeadingEstimatorTracksATurn() {
+    // Once resolved, continuity should follow a real change of direction
+    // rather than sticking to the original heading -- the window rolls over
+    // to the new direction and the nearer end of the new axis is picked.
+    androidfilter::HeadingEstimator estimator(64);
+    estimator.observeReferenceCourse(0.0);
+    feedSyntheticWalk(estimator, 0.0, 64);
+
+    double heading = 0.0;
+    if (!estimator.computeHeading(heading)) {
+        std::fprintf(stderr, "FAIL: no initial heading before the turn\n");
+        ++gFailures;
+        return;
+    }
+    expectAngleNear(heading, 0.0, 0.05, "heading before turn");
+
+    const double turnedHeading = M_PI / 3.0; // 60 degrees, under the quarter-turn continuity limit
+    feedSyntheticWalk(estimator, turnedHeading, 64); // fully replaces the window
+    if (!estimator.computeHeading(heading)) {
+        std::fprintf(stderr, "FAIL: no heading after the turn\n");
+        ++gFailures;
+        return;
+    }
+    expectAngleNear(heading, turnedHeading, 0.05, "heading tracks a turn");
+}
+
+void testHeadingEstimatorNeedsAFullEnoughWindow() {
+    // A fraction of one stride isn't representative of the gait, so a
+    // barely-filled window must not produce an estimate.
+    androidfilter::HeadingEstimator estimator(64);
+    estimator.observeReferenceCourse(0.0);
+    feedSyntheticWalk(estimator, 0.0, 20); // under the 50% fill requirement
+
+    double heading = 0.0;
+    if (estimator.computeHeading(heading)) {
+        std::fprintf(stderr, "FAIL: produced a heading from an underfilled window\n");
+        ++gFailures;
+    }
+}
+
+void testHeadingEstimatorResetClearsResolution() {
+    androidfilter::HeadingEstimator estimator(64);
+    estimator.observeReferenceCourse(0.0);
+    feedSyntheticWalk(estimator, 0.0, 64);
+    estimator.reset();
+
+    if (estimator.haveResolvedHeading()) {
+        std::fprintf(stderr, "FAIL: reset left the 180-degree ambiguity resolved\n");
+        ++gFailures;
+    }
+    double heading = 0.0;
+    if (estimator.computeHeading(heading)) {
+        std::fprintf(stderr, "FAIL: produced a heading immediately after reset\n");
+        ++gFailures;
+    }
+}
+
 void testWeinbergStepLengthCeilingDividedByMinIntervalExceedsPdrSpeedCeiling() {
     // Documents exactly why SensorEngine needs its own plausibility ceiling
     // on PDR-*implied speed*, separate from this step-*length* clamp: the
@@ -675,6 +849,14 @@ int main() {
     testWeinbergStepLengthClampsToCeilingForHugeSwing();
     testWeinbergStepLengthHandlesNegativeSwingGracefully();
     testWeinbergStepLengthCeilingDividedByMinIntervalExceedsPdrSpeedCeiling();
+    testHeadingEstimatorRecoversSyntheticWalkDirection();
+    testHeadingEstimatorReportsNothingWithoutAReferenceCourse();
+    testHeadingEstimatorResolvesAmbiguityFromReferenceCourse();
+    testHeadingEstimatorRejectsIsotropicMotion();
+    testHeadingEstimatorRejectsStandingStill();
+    testHeadingEstimatorTracksATurn();
+    testHeadingEstimatorNeedsAFullEnoughWindow();
+    testHeadingEstimatorResetClearsResolution();
 
     if (gFailures == 0) {
         std::printf("All native core tests passed.\n");

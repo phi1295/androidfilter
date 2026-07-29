@@ -85,15 +85,16 @@ constexpr double kGapWarningCooldownSeconds = 1.0; // avoid log-spamming logcat 
 // pdr_utils.h), which grows roughly linearly with distance walked instead
 // of quadratically with time -- much better for a long GPS gap.
 //
-// This corrects only the *magnitude* of horizontal velocity, not its
-// direction: heading still comes from the attitude source (gravity +
-// magnetometer, or the platform fusion), which self-corrects continuously
-// regardless of GPS and doesn't need PDR's help for that. A step's
-// correction is skipped entirely while the filter's current horizontal
-// speed is too low for its direction to be a meaningful estimate of
-// which way to apply the corrected speed (see kPdrMinDirectionSpeedMps) --
-// this also means PDR only ever refines an already-moving estimate, it
-// can't bootstrap one from a standing start.
+// PDR supplies the *magnitude* of horizontal velocity. The direction it's
+// applied along comes from HeadingEstimator (see heading_estimator.h): a
+// gait-derived travel heading, independent of both the drifting velocity
+// vector and the device's own orientation. That independence is the whole
+// point -- an earlier version rescaled the filter's existing velocity in
+// place, preserving its direction, which meant every step reasserted
+// whatever heading error had already accumulated. Along that path the
+// correction is skipped while horizontal speed is too low for its direction
+// to mean anything (see kPdrMinDirectionSpeedMps), so it can only refine an
+// already-moving estimate; the gait-heading path has no such restriction.
 constexpr double kWeinbergStepLengthConstant = 0.5; // meters; population-average default, not per-user calibrated
 constexpr double kMinStepIntervalSeconds = 0.2; // ~3Hz cap; faster looks like a spurious double-trigger
 constexpr double kMaxStepIntervalSeconds = 2.0; // slower looks like a fresh walking bout, not one stride
@@ -342,6 +343,15 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
         // speed need to be high enough for their respective headings to be
         // meaningful rather than noise.
         if (speedMetersPerSecond >= kMinGpsSpeedForHeadingCorrectionMps) {
+            // Anchor the gait heading estimator's 180-degree ambiguity to a
+            // real course. PCA recovers the axis of travel but not which way
+            // along it, so without this the estimator declines to report a
+            // heading at all -- and once anchored, this also corrects an
+            // estimate that has since flipped. Same speed gate as the yaw
+            // recalibration below, for the same reason: course-over-ground
+            // is only meaningful when actually moving.
+            headingEstimator_.observeReferenceCourse(bearingRad);
+
             Vector3 currentVelocity = kalman_.velocity();
             double currentHorizontalSpeed =
                 std::sqrt(currentVelocity[0] * currentVelocity[0] + currentVelocity[1] * currentVelocity[1]);
@@ -564,34 +574,60 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                                  impliedSpeed, swing, stepDt, kMaxPlausiblePdrSpeedMps);
                         } else {
                             Vector3 velocity = kalman_.velocity();
-                            double horizontalSpeed =
-                                std::sqrt(velocity[0] * velocity[0] + velocity[1] * velocity[1]);
-                            if (horizontalSpeed >= kPdrMinDirectionSpeedMps) {
-                                // Rescale the existing horizontal velocity to
-                                // the PDR-implied speed, keeping its
-                                // direction as-is (see the PDR comment block
-                                // above for why), but never by more than
+                            // Not gated in either branch below: PDR exists
+                            // specifically to correct an already-diverged
+                            // dead-reckoned estimate during a GPS gap, so
+                            // rejecting a correction for being "too
+                            // different" from the current (drifted) state
+                            // would defeat its purpose.
+                            double gaitHeadingRad = 0.0;
+                            if (headingEstimator_.computeHeading(gaitHeadingRad)) {
+                                // Preferred path: take direction from the
+                                // gait itself and magnitude from the step
+                                // model, so the whole velocity vector is
+                                // built from independent evidence. Crucially
+                                // this does NOT reuse the filter's own
+                                // velocity direction, which is the drifted
+                                // quantity -- reasserting it every step is a
+                                // positive feedback loop on heading error
+                                // (see heading_estimator.h).
+                                Vector3 pdrVelocity{
+                                    impliedSpeed * std::sin(gaitHeadingRad),
+                                    impliedSpeed * std::cos(gaitHeadingRad),
+                                    velocity[2]};
+                                double speedStd =
+                                    std::max(kPdrSpeedMinStdDev, impliedSpeed * kPdrSpeedRelativeStdDev);
+                                kalman_.updateVelocity(pdrVelocity, {speedStd, speedStd, 50.0}, /*gate=*/false);
+                            } else {
+                                // Fallback while the gait heading is
+                                // unavailable (window still filling, motion
+                                // too isotropic to read a direction from, or
+                                // the 180-degree ambiguity never resolved
+                                // because GPS never saw us moving): rescale
+                                // the existing velocity, keeping its
+                                // direction, but never by more than
                                 // kMaxPdrVelocityRescaleFactor in one step --
                                 // see that constant for why an unbounded
                                 // rescale produces position jumps rather than
                                 // the correction it intends.
-                                double scale = std::min(impliedSpeed / horizontalSpeed,
-                                                        kMaxPdrVelocityRescaleFactor);
-                                Vector3 pdrVelocity{velocity[0] * scale, velocity[1] * scale, velocity[2]};
-                                // Sized against the speed actually being
-                                // asserted, not the raw implied speed, so a
-                                // clamped (partial) correction doesn't claim
-                                // more confidence than it's entitled to.
-                                double appliedSpeed = horizontalSpeed * scale;
-                                double speedStd =
-                                    std::max(kPdrSpeedMinStdDev, appliedSpeed * kPdrSpeedRelativeStdDev);
-                                // Not gated: PDR exists specifically to
-                                // correct an already-diverged dead-reckoned
-                                // speed during a GPS gap, so rejecting a
-                                // correction for being "too different" from
-                                // the current (drifted) estimate would
-                                // defeat its purpose.
-                                kalman_.updateVelocity(pdrVelocity, {speedStd, speedStd, 50.0}, /*gate=*/false);
+                                double horizontalSpeed =
+                                    std::sqrt(velocity[0] * velocity[0] + velocity[1] * velocity[1]);
+                                if (horizontalSpeed >= kPdrMinDirectionSpeedMps) {
+                                    double scale = std::min(impliedSpeed / horizontalSpeed,
+                                                            kMaxPdrVelocityRescaleFactor);
+                                    Vector3 pdrVelocity{
+                                        velocity[0] * scale, velocity[1] * scale, velocity[2]};
+                                    // Sized against the speed actually being
+                                    // asserted, not the raw implied speed, so
+                                    // a clamped (partial) correction doesn't
+                                    // claim more confidence than it's
+                                    // entitled to.
+                                    double appliedSpeed = horizontalSpeed * scale;
+                                    double speedStd = std::max(kPdrSpeedMinStdDev,
+                                                               appliedSpeed * kPdrSpeedRelativeStdDev);
+                                    kalman_.updateVelocity(
+                                        pdrVelocity, {speedStd, speedStd, 50.0}, /*gate=*/false);
+                                }
                             }
 
                             accumulatedRawStepLength_ += swingFactor;
@@ -656,6 +692,14 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                         // rotating -- see kalman_filter.h.
                         Vector3 worldAccel = attitude_.rotateToWorld(accelReading);
                         worldAccel[2] -= kGravityMetersPerSecondSquared;
+
+                        // Feed the gait-based heading estimator its horizontal
+                        // components. World frame is what makes this robust to
+                        // the phone being pocketed or reoriented: device pose
+                        // has already been divided out by rotateToWorld, so
+                        // the axis this recovers is the body's actual
+                        // direction of travel -- see heading_estimator.h.
+                        headingEstimator_.addSample(worldAccel[0], worldAccel[1]);
 
                         // Track this step's vertical-acceleration swing for
                         // the Weinberg step-length model (see the

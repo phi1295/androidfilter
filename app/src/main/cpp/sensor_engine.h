@@ -8,6 +8,7 @@
 
 #include "attitude_estimator.h"
 #include "geo_utils.h"
+#include "heading_estimator.h"
 #include "kalman_filter.h"
 
 namespace androidfilter {
@@ -70,7 +71,9 @@ struct EngineSnapshot {
 // is detected as stationary (see threadMain's ZUPT block in the .cpp), a
 // step-based pedestrian-dead-reckoning speed correction bounds drift while
 // it's walking/running instead (see threadMain's PDR block, and
-// pdr_utils.h), a barometer (where present) refines the Up axis: pressure
+// pdr_utils.h) -- aimed along a gait-derived heading rather than the
+// filter's own drifting velocity direction (see heading_estimator.h), a
+// barometer (where present) refines the Up axis: pressure
 // readings give a precise *relative* altitude but drift in absolute terms
 // with weather, so they're periodically re-anchored (baroOffsetMeters_)
 // against GPS altitude whenever a reasonably accurate fix arrives, GPS
@@ -120,6 +123,11 @@ private:
     mutable std::mutex mutex_;
     AttitudeEstimator attitude_;
     KalmanFilter9D kalman_;
+    // Gait-derived direction of travel, used to aim PDR's velocity
+    // correction. Fed world-frame horizontal acceleration by the sensor
+    // thread and re-anchored against GPS course by onGpsFix, so -- like the
+    // barometer and step-calibration state -- it lives under mutex_.
+    HeadingEstimator headingEstimator_;
     GeoOrigin origin_;
     bool haveState_ = false;
     int64_t lastGyroTimestampNs_ = 0;
