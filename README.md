@@ -145,10 +145,19 @@ frame, meters and m/s:
   | + PDR, stride 30% off | 14.7 m |
   | + PDR, gait heading 30° off | 123.6 m |
 
-  GPS speed/bearing updates do not rescue it. Since PDR's own correctness is
-  exactly what can't be verified in the moment, deferring to GPS whenever GPS
-  is healthy is the favourable trade -- with suppression, every row above
-  collapses back to the GPS-only figure. Steps still accumulate toward stride
+  GPS speed/bearing updates do not rescue it. Whether to defer therefore
+  turns on how trustworthy PDR is, not on GPS being pristine: an
+  **uncalibrated** PDR always yields while GPS is present, and a calibrated
+  one is allowed to help (it genuinely does -- 1.0 m to 0.5 m above). With
+  suppression, every degraded row above collapses back to the GPS-only
+  figure.
+
+  The bar for "GPS is present" is deliberately generous (40 m). An earlier
+  15 m bar was far too strict -- real phone GPS routinely reports 15-25 m in
+  a pocket, near buildings, or under cover, so suppression never engaged in
+  ordinary use and uncalibrated PDR fought GPS the whole time. That presents
+  specifically as position drifting off *once walking starts*, while standing
+  still looks fine, since PDR only fires on steps. Steps still accumulate toward stride
   calibration while suppressed, which is the whole mechanism by which PDR
   becomes trustworthy for the gap it exists to cover.
 

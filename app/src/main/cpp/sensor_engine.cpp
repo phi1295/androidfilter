@@ -148,7 +148,16 @@ constexpr double kMaxPlausiblePdrSpeedMps = 4.0; // ~14.4 km/h, a brisk run
 // verified in the moment, deferring to GPS whenever GPS is healthy is the
 // favourable trade; the step is still accumulated for stride calibration.
 constexpr double kPdrSuppressionAfterGpsSeconds = 5.0;
-constexpr double kMaxHorizontalAccuracyForPdrSuppressionMeters = 15.0;
+// Deliberately generous. This is not "is the fix good?" but "is GPS present
+// at all?", and the comparison that matters is against PDR rather than
+// against perfection. An earlier 15 m bar was far too strict: real phone GPS
+// routinely reports 15-25 m in a pocket, near buildings, or under cover, so
+// suppression simply never engaged in ordinary use and uncalibrated PDR
+// fought GPS the whole time -- visible as position drifting off as soon as
+// walking started, while standing still looked fine (PDR only fires on
+// steps). A 25 m fix still constrains position far better than a stride
+// model that may be 30% wrong.
+constexpr double kMaxHorizontalAccuracyForPdrSuppressionMeters = 40.0;
 
 // Relative speed uncertainty to claim before GPS-anchored stride calibration
 // has fitted a stride scale for this user. kWeinbergStepLengthConstant
@@ -712,21 +721,25 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                                  impliedSpeed, swing, stepDt, kMaxPlausiblePdrSpeedMps);
                         } else if (lastGoodGpsFixNs_ != 0 &&
                                    static_cast<double>(event.timestamp - lastGoodGpsFixNs_) / 1e9 <
-                                       kPdrSuppressionAfterGpsSeconds) {
-                            // GPS is healthy and recent, so it is strictly
-                            // better information than PDR -- stand PDR's
-                            // velocity correction down rather than let a
-                            // possibly-miscalibrated stride or gait heading
-                            // fight a working fix (see
-                            // kPdrSuppressionAfterGpsSeconds for the measured
-                            // cost of not doing this).
+                                       kPdrSuppressionAfterGpsSeconds &&
+                                   !strideCalibrator_.calibrated()) {
+                            // GPS is present and PDR has not yet earned the
+                            // right to argue with it. Whether to defer turns
+                            // on how trustworthy PDR is, not on GPS being
+                            // pristine: measured with GPS at 1 Hz while
+                            // walking, a *calibrated* PDR improves RMS
+                            // position error from 1.0 m to 0.5 m, while an
+                            // uncalibrated one degrades it to 6 m at a 15%
+                            // stride error and 15 m at 30%. So an
+                            // uncalibrated PDR always yields to GPS, and a
+                            // calibrated one is allowed to help.
                             //
                             // The step still counts toward stride
-                            // calibration below: those GPS-anchored windows
-                            // are exactly how the stride scale gets fitted,
-                            // so suppressing accumulation here would prevent
-                            // PDR from ever becoming trustworthy for the gap
-                            // it exists to cover.
+                            // calibration below: those GPS-anchored segments
+                            // are exactly how the stride gets fitted, so
+                            // suppressing accumulation here would keep PDR
+                            // permanently untrustworthy for the gap it exists
+                            // to cover.
                             strideCalibrator_.addStepSwing(swingFactor);
                         } else {
                             Vector3 velocity = kalman_.velocity();
