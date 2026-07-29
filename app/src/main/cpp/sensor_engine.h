@@ -229,6 +229,26 @@ private:
     double diagLastGpsSpeedMps_ = -1.0;
     bool diagPdrSuppressed_ = false;
 
+    // GPS-authoritative reporting. The *internal* filter state is left
+    // untouched -- it still fuses normally, and is what feeds the stride
+    // calibrator, whose accuracy depends on the fused estimate's ~1-2 m
+    // endpoint error rather than a raw fix's ~5 m. What this offset changes
+    // is only what gets *reported*: reported = kalman_.position() + offset,
+    // with the offset driven toward (fix - filterPosition) on every accepted
+    // accurate fix.
+    //
+    // The result is that while GPS is present the reported position converges
+    // onto GPS rather than onto the filter's own opinion of where you are,
+    // and when GPS stops the offset simply freezes -- so dead reckoning
+    // continues smoothly from the last GPS-anchored position with no jump at
+    // the boundary, in either direction.
+    Vector3 reportOffset_{};
+    bool haveReportOffset_ = false;
+
+    // Reported position (internal estimate plus reportOffset_). Requires
+    // mutex_ held.
+    Vector3 reportedPosition() const;
+
     // Timestamp (CLOCK_BOOTTIME, matching sensor event timestamps) of the
     // last GPS position fix that was both accurate and accepted by the
     // outlier gate. PDR defers to GPS while this is recent -- see

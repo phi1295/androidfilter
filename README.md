@@ -525,6 +525,41 @@ computed natively (`geo_utils::toGeodetic`, the algebraic inverse of the
 the current local ENU offset, and are only meaningful when `originValid` is
 true.
 
+### GPS-authoritative reporting
+
+While GPS fixes are arriving, the *reported* position is driven onto them
+rather than onto the filter's own prediction. A fused estimate only beats raw
+GPS while the inertial side is trustworthy; when it isn't, fusion pulls a
+perfectly good fix away from the truth, and the more confident the filter is
+in itself the harder it pulls. Making GPS authoritative means "GPS available"
+is a case the output can be trusted in without first having to be right about
+the IMU.
+
+It is applied as an offset on the reported position only
+(`reportOffset_`), eased toward each accepted fix at
+`kGpsAuthorityBlendGain`. Two consequences matter:
+
+- **The internal filter state keeps fusing normally.** That matters because
+  the stride calibrator consumes the fused estimate, whose endpoint error is
+  ~1-2 m against a raw fix's ~5 m, and calibration accuracy scales as
+  `sigma / sqrt(segmentLength * totalDistance)`. Letting GPS-authoritative
+  reporting leak into calibration would roughly triple that noise and need
+  2-3x more walking for the same stride confidence. PDR therefore keeps
+  learning from GPS at full quality even while its own corrections are
+  standing down.
+- **The handoff is continuous in both directions.** When fixes stop the
+  offset simply freezes, so dead reckoning continues from the last
+  GPS-anchored position rather than jumping to wherever the filter's internal
+  estimate had drifted. Measured discontinuity at the transition: 0.014 m.
+
+This is deliberately **insurance rather than accuracy**. In simulation, with
+a well-behaved inertial path, pure fusion is better (1.79 m mean error vs
+~2.4 m for GPS-authoritative, both against 5 m fixes). What it buys is a
+bound: the reported position cannot wander away from GPS on the strength of a
+bad inertial prediction. Velocity is deliberately left as the filtered
+estimate -- it is what ZUPT acts on, and GPS reports no usable bearing at
+walking speeds near zero.
+
 ### Keeping the stride calibrated
 
 Because stride calibration dominates GPS-free error, it has to happen from
