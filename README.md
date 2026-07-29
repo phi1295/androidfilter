@@ -89,8 +89,7 @@ frame, meters and m/s:
   reject bad data, since accurate fixes correcting it would themselves look
   like implausible outliers relative to the bad anchor.
 - **Zero-velocity update (ZUPT)**: between GPS fixes, if the accelerometer
-  magnitude's rolling variance stays below a threshold for ~0.75s (and, on
-  devices with a step-counter sensor, no step landed in that window), the
+  magnitude's rolling variance stays below a threshold for ~0.75s, the
   device is treated as stationary and a `{0,0,0}` velocity pseudo-measurement
   is applied. This bounds drift for the common "stopped at a light / paused"
   case, which would otherwise accumulate silently from accelerometer bias
