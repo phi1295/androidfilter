@@ -304,6 +304,32 @@ Kalman convergence once moving) corrects it quickly rather than the filter
 overtrusting a stale guess. There's still no way to start entirely offline
 with zero location history: some prior fix (live or cached) is required.
 
+### GNSS acquisition status
+
+Nothing arrives from Android's location stack until GPS actually locks, so a
+cold start -- which can legitimately run for minutes with no almanac, indoors,
+or under cover -- is otherwise indistinguishable from a hang or a failure.
+`LocationBridge` therefore also subscribes to `GnssStatus` callbacks, which
+*do* arrive continuously while acquiring, and surfaces them on `PositionUpdate`:
+
+- `satellitesVisible` / `satellitesUsedInFix` -- the second is the number
+  worth watching while waiting, since roughly four are needed before a fix is
+  possible at all; seeing it climb means progress rather than a stall.
+- `fixCount` and `secondsSinceLastFix` -- whether live fixes are arriving,
+  and how stale the newest one is.
+- `timeToFirstFixSeconds` -- time to first fix as the GNSS engine itself
+  reported it.
+- `gpsProviderEnabled` -- false when Location is switched off in system
+  settings, which otherwise presents exactly like a receiver still acquiring
+  (an easy confusion when the toggle is being used deliberately to test
+  GPS-free behaviour).
+
+Both the main screen and the map screen render these as a status line, so the
+wait for a first fix is visible rather than silent. Note that a
+last-known-location seed does not count as a fix here: the filter may report
+a valid position from a cached seed while `fixCount` is still 0, which is
+accurate -- no live fix has arrived yet.
+
 ### Detecting dropped sensor events
 
 `SensorEngine`'s read loop drains its `ASensorEventQueue` fully on every
@@ -585,6 +611,7 @@ app/src/main/java/com/androidfilter/app/
   TrackingPreferences.kt      persists the user's on/off intent for BootReceiver
   MainActivity.kt             demo UI; binds to the service like any external client would
   MapActivity.kt              OSMDroid test map; plots live lat/lon from the service
+  GnssStatusText.kt           formats GNSS acquisition status for the UI
   LoggingActivity.kt          stream selection + start/stop for CSV data logging
   LoggingPreferences.kt       persists the selected log streams
   PositionUpdate.kt           Parcelable filter snapshot, shared across the AIDL boundary

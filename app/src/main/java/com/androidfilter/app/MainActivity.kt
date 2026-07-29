@@ -164,9 +164,13 @@ class MainActivity : AppCompatActivity() {
                 update.horizontalSpeedMps,
                 update.positionUncertaintyMeters,
                 getString(if (update.baroActive) R.string.altitude_source_baro else R.string.altitude_source_gps),
-            )
+            ) + "\n" + gnssStatusLine(this, update)
         } else {
-            getString(R.string.waiting_for_gps_fix)
+            // Before the first fix there is nothing to report but the
+            // acquisition status -- which is the whole point of showing it,
+            // since a cold start can otherwise sit here for minutes looking
+            // indistinguishable from a hang.
+            getString(R.string.waiting_for_gps_fix) + "\n" + gnssStatusLine(this, update)
         }
     }
 

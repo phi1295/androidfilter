@@ -129,7 +129,11 @@ class MapActivity : AppCompatActivity() {
 
     private fun renderUpdate(update: PositionUpdate) {
         if (!update.valid || !update.originValid) {
-            coordinateText.setText(R.string.map_waiting_for_fix)
+            // Same acquisition status as the main screen: while waiting for a
+            // cold start there's nothing to plot, so this is the only signal
+            // that anything is happening at all.
+            coordinateText.text =
+                getString(R.string.map_waiting_for_fix) + "\n" + gnssStatusLine(this, update)
             return
         }
 
@@ -148,6 +152,6 @@ class MapActivity : AppCompatActivity() {
             update.currentLatitudeDeg,
             update.currentLongitudeDeg,
             update.positionUncertaintyMeters,
-        )
+        ) + "\n" + gnssStatusLine(this, update)
     }
 }

@@ -2,10 +2,12 @@ package com.androidfilter.app
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.location.GnssStatus
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Bundle
+import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 
@@ -25,25 +27,92 @@ class LocationBridge(private val context: Context) {
 
     private var locationManager: LocationManager? = null
     private var listener: LocationListener? = null
+    private var gnssCallback: GnssStatus.Callback? = null
+
+    /**
+     * GNSS acquisition status, for telling "the receiver is working on it"
+     * apart from "nothing is happening" during the cold-start wait before the
+     * first fix -- which is otherwise invisible, since no location callback
+     * arrives at all until a fix exists.
+     *
+     * All of these are written from GNSS/location callbacks and read when
+     * building a [PositionUpdate]. Both happen on the main looper (see the
+     * Handler passed to registerGnssStatusCallback and requestLocationUpdates),
+     * so the @Volatile markers are belt-and-braces rather than load-bearing.
+     */
+    @Volatile
+    var satellitesVisible: Int = 0
+        private set
+
+    /** Satellites actually contributing to a fix; roughly 4+ are needed for one. */
+    @Volatile
+    var satellitesUsedInFix: Int = 0
+        private set
+
+    @Volatile
+    var fixCount: Int = 0
+        private set
+
+    /** [SystemClock.elapsedRealtimeNanos] of the last fix, or 0 if none yet. */
+    @Volatile
+    var lastFixElapsedRealtimeNanos: Long = 0L
+        private set
+
+    /** Time to first fix as the GNSS engine reported it, or 0 if not yet fixed. */
+    @Volatile
+    var timeToFirstFixSeconds: Double = 0.0
+        private set
+
+    /**
+     * Whether the system GPS provider is currently enabled. Distinguishes
+     * "Location is switched off" from "the receiver is still acquiring" --
+     * both otherwise present as no fixes and no satellites, which is
+     * especially confusing when the toggle is being used deliberately to
+     * test GPS-free behaviour.
+     */
+    @Volatile
+    var gpsProviderEnabled: Boolean = false
+        private set
 
     @SuppressLint("MissingPermission") // caller is required to have checked permissions first
     fun start() {
         val manager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
         locationManager = manager
 
+        registerGnssStatus(manager)
         seedFromLastKnownLocation(manager)
 
         val newListener = object : LocationListener {
-            override fun onLocationChanged(location: Location) = forward(location)
+            override fun onLocationChanged(location: Location) {
+                // Counted here rather than in forward(), which is also the
+                // path a cached last-known seed takes -- that isn't a live
+                // fix and shouldn't read as one in the acquisition status.
+                fixCount++
+                lastFixElapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
+                forward(location)
+            }
 
             @Deprecated("Deprecated in Java", ReplaceWith(""))
             override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
-            override fun onProviderEnabled(provider: String) = Unit
-            override fun onProviderDisabled(provider: String) = Unit
+
+            override fun onProviderEnabled(provider: String) {
+                if (provider == LocationManager.GPS_PROVIDER) gpsProviderEnabled = true
+            }
+
+            override fun onProviderDisabled(provider: String) {
+                if (provider != LocationManager.GPS_PROVIDER) return
+                gpsProviderEnabled = false
+                // No further satellite callbacks will arrive; leaving the
+                // last counts up would misreport a disabled receiver as one
+                // still tracking satellites.
+                satellitesVisible = 0
+                satellitesUsedInFix = 0
+            }
         }
         listener = newListener
 
-        if (manager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+        gpsProviderEnabled = manager.isProviderEnabled(LocationManager.GPS_PROVIDER)
+        if (gpsProviderEnabled) {
             manager.requestLocationUpdates(
                 LocationManager.GPS_PROVIDER,
                 MIN_UPDATE_INTERVAL_MS,
@@ -56,8 +125,44 @@ class LocationBridge(private val context: Context) {
 
     fun stop() {
         listener?.let { locationManager?.removeUpdates(it) }
+        gnssCallback?.let { locationManager?.unregisterGnssStatusCallback(it) }
         listener = null
+        gnssCallback = null
         locationManager = null
+        satellitesVisible = 0
+        satellitesUsedInFix = 0
+    }
+
+    /**
+     * Subscribes to GNSS satellite status. Unlike location updates, these
+     * callbacks arrive continuously *while acquiring*, which is exactly the
+     * window the user otherwise has no visibility into: a receiver that can
+     * see ten satellites but hasn't locked yet looks identical to one that
+     * isn't running at all.
+     */
+    @SuppressLint("MissingPermission")
+    private fun registerGnssStatus(manager: LocationManager) {
+        val callback = object : GnssStatus.Callback() {
+            override fun onSatelliteStatusChanged(status: GnssStatus) {
+                satellitesVisible = status.satelliteCount
+                var used = 0
+                for (i in 0 until status.satelliteCount) {
+                    if (status.usedInFix(i)) used++
+                }
+                satellitesUsedInFix = used
+            }
+
+            override fun onFirstFix(ttffMillis: Int) {
+                timeToFirstFixSeconds = ttffMillis / 1000.0
+            }
+
+            override fun onStopped() {
+                satellitesVisible = 0
+                satellitesUsedInFix = 0
+            }
+        }
+        gnssCallback = callback
+        manager.registerGnssStatusCallback(callback, Handler(Looper.getMainLooper()))
     }
 
     /**

@@ -20,6 +20,11 @@
     <string name="map_waiting_for_fix">Waiting for a GPS fix to anchor the filter…</string>
     <string name="map_coordinate_format">%1$.6f, %2$.6f  (±%3$.1f m)</string>
     <string name="map_recenter">Recenter</string>
+    <string name="gnss_provider_disabled">GPS is turned off in system settings</string>
+    <string name="gnss_satellites_format">sats: %1$d/%2$d used</string>
+    <string name="gnss_no_fix_yet">no fix yet</string>
+    <string name="gnss_first_fix_format">first fix in %1$.0fs</string>
+    <string name="gnss_last_fix_format">last fix %1$.0fs ago (%2$d total)</string>
     <string name="data_logging">Data Logging</string>
     <string name="logging_activity_title">Data Logging</string>
     <string name="logging_streams_heading">Streams to record</string>

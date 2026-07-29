@@ -108,8 +108,29 @@ class DeadReckoningService : Service() {
             ?: DEFAULT_ATTITUDE_SOURCE
     }
 
-    private fun currentPosition(): PositionUpdate =
-        PositionUpdate.fromNative(NativeEngine.nativeGetState(), SystemClock.elapsedRealtimeNanos())
+    /**
+     * Combines the native filter state with [LocationBridge]'s GNSS
+     * acquisition status -- the two live on opposite sides of the JNI
+     * boundary (the filter has no idea how many satellites are visible;
+     * Android's location stack has no idea what the filter is doing), and
+     * consumers want them as one snapshot.
+     */
+    private fun currentPosition(): PositionUpdate {
+        val nowNanos = SystemClock.elapsedRealtimeNanos()
+        val lastFixNanos = locationBridge.lastFixElapsedRealtimeNanos
+        val secondsSinceLastFix =
+            if (lastFixNanos == 0L) -1.0 else (nowNanos - lastFixNanos) / 1_000_000_000.0
+        return PositionUpdate.fromNative(
+            NativeEngine.nativeGetState(),
+            nowNanos,
+            satellitesVisible = locationBridge.satellitesVisible,
+            satellitesUsedInFix = locationBridge.satellitesUsedInFix,
+            fixCount = locationBridge.fixCount,
+            secondsSinceLastFix = secondsSinceLastFix,
+            timeToFirstFixSeconds = locationBridge.timeToFirstFixSeconds,
+            gpsProviderEnabled = locationBridge.gpsProviderEnabled,
+        )
+    }
 
     private fun broadcastCurrentPosition() {
         val update = currentPosition()
