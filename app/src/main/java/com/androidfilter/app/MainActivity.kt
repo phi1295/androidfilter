@@ -200,6 +200,16 @@ class MainActivity : AppCompatActivity() {
         ) {
             missing += Manifest.permission.POST_NOTIFICATIONS
         }
+        // Android 10+ gates TYPE_STEP_DETECTOR behind this. Without it the
+        // sensor reports as present and delivers nothing, which takes PDR and
+        // stride calibration silently offline -- the failure that made every
+        // amount of PDR tuning pointless, because PDR was never running.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            missing += Manifest.permission.ACTIVITY_RECOGNITION
+        }
 
         // Location is the only permission tracking actually depends on, so
         // start the moment it's held. POST_NOTIFICATIONS only controls

@@ -175,6 +175,17 @@ constexpr double kMaxPlausiblePdrSpeedMps = 4.0; // ~14.4 km/h, a brisk run
 // inertial prediction, which is the failure this exists to rule out.
 constexpr double kGpsAuthorityBlendGain = 0.3;
 
+// Watchdog for a step detector that reports as present but never fires.
+// TYPE_STEP_DETECTOR is gated behind ACTIVITY_RECOGNITION on Android 10+, and
+// when that permission is missing the sensor still enumerates, still enables
+// without error, and simply delivers nothing -- taking PDR and stride
+// calibration offline while every other signal says the sensor is fine. That
+// failure is invisible from the outside and makes all PDR tuning pointless,
+// so it is called out explicitly: if the device has been non-quiescent this
+// long with the sensor enabled and not one step has arrived, something is
+// wrong with the sensor, not with the tuning.
+constexpr double kStepDetectorSilenceWarningSeconds = 60.0;
+
 constexpr double kPdrSuppressionAfterGpsSeconds = 5.0;
 // Deliberately generous. This is not "is the fix good?" but "is GPS present
 // at all?", and the comparison that matters is against PDR rather than
@@ -677,6 +688,7 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
         ASensorEventQueue_enableSensor(queue, rotationVector);
         ASensorEventQueue_setEventRate(queue, rotationVector, sampleIntervalUs(rotationVector));
     }
+    bool haveStepDetector = stepDetector != nullptr;
     if (stepDetector) {
         ASensorEventQueue_enableSensor(queue, stepDetector);
         ASensorEventQueue_setEventRate(queue, stepDetector, sampleIntervalUs(stepDetector));
@@ -714,6 +726,12 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
     double stepWindowMinVerticalAccel = 0.0;
     double stepWindowMaxVerticalAccel = 0.0;
     bool haveStepWindowSample = false;
+
+    // Silent-step-detector watchdog state: how long the device has been
+    // detected as moving, and whether the warning has already been issued.
+    // See kStepDetectorSilenceWarningSeconds.
+    int64_t movingSinceNs = 0;
+    bool warnedStepDetectorSilent = false;
 
     // Set by the ACCELEROMETER case (which already computes stationary
     // detection for ZUPT), read by the GYROSCOPE case to drive gyro bias
@@ -955,6 +973,26 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                         static_cast<double>(event.timestamp - belowVarianceThresholdSinceNs) / 1e9 >=
                             kStationaryMinDurationSeconds;
                     isQuiescent = quiescentLongEnough; // read by the GYROSCOPE case for ZARU
+
+                    // Watchdog: accumulate non-quiescent time and complain if
+                    // the step detector has been enabled yet silent throughout.
+                    if (!quiescentLongEnough) {
+                        if (movingSinceNs == 0) movingSinceNs = event.timestamp;
+                        double movingFor = static_cast<double>(event.timestamp - movingSinceNs) / 1e9;
+                        if (!warnedStepDetectorSilent && haveStepDetector &&
+                            diagLastStepNs_ == 0 && movingFor >= kStepDetectorSilenceWarningSeconds) {
+                            warnedStepDetectorSilent = true;
+                            LOGW("Step detector enabled but has produced NO events after %.0fs of "
+                                 "detected motion. On Android 10+ this almost always means the "
+                                 "ACTIVITY_RECOGNITION permission is missing or denied: the sensor "
+                                 "enumerates and enables successfully but never fires. PDR and "
+                                 "stride calibration are offline; dead reckoning is running on the "
+                                 "IMU alone and will diverge.",
+                                 movingFor);
+                        }
+                    } else {
+                        movingSinceNs = 0;
+                    }
 
                     // Mirror the stationary-detection inputs for diagnostics().
                     // These are the numbers that answer "why isn't ZUPT

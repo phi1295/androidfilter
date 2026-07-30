@@ -110,6 +110,19 @@ frame, meters and m/s:
   reason a step detected *while* the device reads as stationary is now
   discarded outright rather than driving PDR, since it can only be a false
   positive.
+- **PDR requires the `ACTIVITY_RECOGNITION` permission.** Android 10+ gates
+  `TYPE_STEP_DETECTOR` behind it, and when it is missing the sensor still
+  enumerates, `getDefaultSensor` still returns it, and enabling it still
+  succeeds -- it simply delivers zero events, silently. That takes PDR and
+  stride calibration entirely offline while every other signal reports the
+  sensor as healthy. A real 6.5-minute walk logged with the permission absent
+  produced 0 step events, a stride scale frozen at the uncalibrated 1.0, and
+  horizontal speed reaching 34 m/s against a true 1.0-1.6 m/s, because
+  nothing was left to bound velocity while walking. `SensorEngine` now warns
+  to logcat if the step detector has been enabled but silent through a
+  sustained period of detected motion (see
+  `kStepDetectorSilenceWarningSeconds`), since no amount of PDR tuning means
+  anything while PDR is not running at all.
 - **Step-based pedestrian dead reckoning (PDR)**: ZUPT covers being
   stopped; this covers the opposite case, actually walking/running without
   GPS, where unaided double-integration has *unbounded* speed/position
