@@ -1256,6 +1256,12 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                                 record.velocityHeadingRad =
                                     std::atan2(stateVelocity[0], stateVelocity[1]);
                             }
+                            // Body +Y expressed in world ENU is column 1 of
+                            // the body-to-world rotation, so its heading is
+                            // atan2(east, north) of that column.
+                            const Matrix3& bodyToWorld = attitude_.rotationBodyToWorld();
+                            record.deviceYawRad =
+                                std::atan2(bodyToWorld[0][1], bodyToWorld[1][1]);
                             record.stepLengthScale = strideCalibrator_.scale();
                             record.baroActive = haveBaroCalibration_;
                             record.stationary = quiescentLongEnough;

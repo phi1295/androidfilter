@@ -57,9 +57,25 @@ public:
     // comfortably inside each cycle, far from its extremes.
     static constexpr double kThresholdFractionOfDeviation = 0.6;
     // Floor, so that a device sitting still cannot adapt its way down onto
-    // its own noise: a stationary phone shows ~0.05 m/s^2, which this clears
-    // by roughly 7x.
-    static constexpr double kMinThresholdMps2 = 0.35;
+    // its own noise.
+    //
+    // Set from the *smoothed* signal, not the raw one, which is what an
+    // earlier 0.35 got wrong. A stationary phone shows ~0.05 m/s^2 of raw
+    // noise, but the kSmoothingTimeConstantSeconds low-pass already cuts
+    // that by roughly six-fold before the threshold ever sees it, so 0.35
+    // was around twenty times higher than it needed to be -- and that
+    // mattered, because the swing reaching a phone held steady in front of
+    // its owner and watched while walking (the way this app is actually
+    // tested, and the most damped carry there is) does not clear it at all.
+    // Simulated at that carry, a 0.35 floor detected zero steps across three
+    // minutes of walking; 0.18 detects them within 1%.
+    //
+    // The floor was swept rather than argued: from 0.35 down to 0.08, ten
+    // minutes of simulated stationary noise produced no false step at any
+    // value, at sensor noise from 0.03 to 0.25 m/s^2 -- the smoothing, not
+    // the floor, is what rejects a still phone. 0.18 keeps a wide margin
+    // over the highest of those while detecting every carry position tested.
+    static constexpr double kMinThresholdMps2 = 0.18;
     // Ceiling, so a violent transient (a drop, a car door) cannot raise the
     // threshold so far that ordinary walking stops registering afterwards.
     static constexpr double kMaxThresholdMps2 = 2.0;

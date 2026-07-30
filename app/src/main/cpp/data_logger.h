@@ -59,6 +59,14 @@ struct FilterStateRecord {
     // for a velocity direction to mean anything.
     bool haveVelocityHeading = false;
     double velocityHeadingRad = 0.0;
+    // Where the phone's own +Y axis (the top of the screen) points, in
+    // radians clockwise from north. Not a travel heading and never used as
+    // one -- logged so post-processing can ask whether, for a given carry
+    // position, it happens to track the direction of travel. It plainly does
+    // not for a phone in a pocket, but for one held out front and watched
+    // while walking it is close to the strongest heading signal available,
+    // and that cannot be settled by argument.
+    double deviceYawRad = 0.0;
     double stepLengthScale = 1.0;
     bool baroActive = false;
     // Whether the accelerometer-variance test currently reports the device

@@ -83,7 +83,7 @@ const char* logStreamHeader(LogStream stream) {
             return "timestamp_ns,east_m,north_m,up_m,ve_mps,vn_mps,vu_mps,"
                    "accel_bias_x,accel_bias_y,accel_bias_z,pos_unc_m,"
                    "lat_deg,lon_deg,gait_heading_rad,velocity_heading_rad,"
-                   "step_length_scale,baro_active,stationary\n";
+                   "step_length_scale,baro_active,stationary,device_yaw_rad\n";
     }
     return nullptr;
 }
@@ -294,8 +294,9 @@ void DataLogger::logFilterState(const FilterStateRecord& r) {
                         r.haveGaitHeading, r.gaitHeadingRad);
     n += appendOptional(row + n, static_cast<int>(sizeof(row)) - n,
                         r.haveVelocityHeading, r.velocityHeadingRad);
-    n += std::snprintf(row + n, sizeof(row) - static_cast<std::size_t>(n), ",%.9g,%d,%d\n",
-                       r.stepLengthScale, r.baroActive ? 1 : 0, r.stationary ? 1 : 0);
+    n += std::snprintf(row + n, sizeof(row) - static_cast<std::size_t>(n), ",%.9g,%d,%d,%.9g\n",
+                       r.stepLengthScale, r.baroActive ? 1 : 0, r.stationary ? 1 : 0,
+                       r.deviceYawRad);
     appendRow(kLogFilterState, row, n);
 }
 

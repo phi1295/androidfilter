@@ -1344,6 +1344,20 @@ void testStepDetectorAdaptsToADampedCarry() {
     expectNear(steps, 30.0 * 1.8, 3.0, "StepDetector counts a damped-carry walk");
 }
 
+void testStepDetectorHandlesAPhoneHeldSteadyInFront() {
+    // The carry this app is actually tested in: held out front and watched
+    // while walking, so the hand is deliberately stabilising it. It is the
+    // most damped case there is -- far weaker than a pocket, let alone a
+    // swinging arm -- and the original 0.35 m/s^2 threshold floor missed it
+    // completely, detecting zero steps across three minutes of simulated
+    // walking. Small amplitude is the whole point of this test; raising it
+    // to something more comfortable would silently retire the case.
+    androidfilter::StepDetector detector;
+    int steps = runSyntheticWalk(detector, 40.0, 1.8, /*amplitudeMps2=*/0.35, 200.0,
+                                 /*noiseAmplitude=*/0.05);
+    expectNear(steps, 40.0 * 1.8, 5.0, "StepDetector counts a phone held steady in front");
+}
+
 void testStepDetectorThresholdRestsOnItsFloorWhenStill() {
     // The flip side of adapting: with nothing but noise to measure, the
     // threshold must not follow it down, or the detector would tune itself
@@ -1511,6 +1525,7 @@ int main() {
     testStepDetectorIgnoresAStationaryPhone();
     testStepDetectorIgnoresSlowCarryPostureChange();
     testStepDetectorAdaptsToADampedCarry();
+    testStepDetectorHandlesAPhoneHeldSteadyInFront();
     testStepDetectorThresholdRestsOnItsFloorWhenStill();
     testStepDetectorRejectsSlowHandling();
     testStepDetectorRejectsImpactRinging();

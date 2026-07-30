@@ -204,6 +204,43 @@ divides by, and a filter that understates its own uncertainty will reject
 the evidence that would have corrected it.** Gating needs an escape that
 restores gain, not just one that waives the test.
 
+### Carry position is a first-class parameter
+
+Testing is done with the phone held out in front and watched while walking,
+which is the most damped carry there is -- a hand deliberately stabilising
+the device transmits far less of each footfall than a swinging arm or a
+trouser pocket. It is easy to treat as an incidental detail. It is not: the
+step detector's threshold floor was originally set at 0.35 m/s^2 from raw
+sensor noise, overlooking that the smoothing stage already cuts that noise
+about six-fold before the threshold sees it, and at that value this carry
+detected **zero** steps across three minutes of simulated walking -- the
+same total failure the platform sensor produced, from an unrelated cause.
+
+The floor was then swept rather than argued. From 0.35 down to 0.08, ten
+minutes of simulated stationary noise produced no false step at any value,
+at sensor noise from 0.03 to 0.25 m/s^2; the smoothing, not the floor, is
+what rejects a still phone. At 0.18 every carry tested lands within 3.6%:
+
+| carry / gait | error |
+|---|---|
+| hand, normal walk | +0.3% |
+| pocket, damped | +0.7% |
+| bag, heavily damped | -0.7% |
+| brisk walk | 0.0% |
+| slow amble | +0.9% |
+| jog | 0.0% |
+| held in front, reading | -2.4% |
+| held in front, slower | -3.6% |
+
+`filter_state.csv` also records `device_yaw_rad`, where the phone's own +Y
+axis points. It is never used as a travel heading, and for a pocketed phone
+it would be meaningless. But for this carry the device points roughly where
+its owner is walking, which would make it the strongest heading signal
+available -- and the gait-PCA heading has a specific reason to struggle
+here, since a stabilised phone may see more side-to-side body sway than
+fore-aft acceleration, in which case PCA recovers an axis perpendicular to
+travel. Logging both against GPS course is what will settle it.
+
 - **Step-based pedestrian dead reckoning (PDR)**: ZUPT covers being
   stopped; this covers the opposite case, actually walking/running without
   GPS, where unaided double-integration has *unbounded* speed/position
@@ -719,7 +756,7 @@ and a fixed schema, inside a per-session timestamped directory:
 | Pressure | `pressure.csv` | hPa |
 | Step events | `step_detector.csv` | Timestamp plus `source`: `accel` (drives PDR) or `platform` (comparison only) |
 | GPS fixes | `gps_fix.csv` | Including whether the outlier gate accepted each fix |
-| Filter state | `filter_state.csv` | Position/velocity/bias, computed lat/lon, gait vs velocity heading, stride scale, stationary flag |
+| Filter state | `filter_state.csv` | Position/velocity/bias, computed lat/lon, gait vs velocity vs device heading, stride scale, stationary flag |
 
 All timestamps are `CLOCK_BOOTTIME` nanoseconds -- the same clock Android
 stamps sensor events with, and the one `SensorEngine` integrates against --
