@@ -265,6 +265,42 @@ trace, 61% of two-second windows clear the 2.0 anisotropy bar (median ratio
 2.37), so a dominant axis of horizontal acceleration is usually there to be
 found.
 
+### What a GPS-free stretch actually costs, measured
+
+The last 75 s of a logged walk had no GPS. In it: 92 steps, so roughly 69 m
+of real walking, against 34 m of reported movement -- about half the
+distance, before heading error is even counted. Final reported uncertainty
+was 5.4 m, which is itself the filter being over-confident about a much
+larger error.
+
+Two independent error sources explain it, and both are measured rather than
+assumed.
+
+**Distance.** Metres per step over 20-second windows across the walk: mean
+0.744 m, standard deviation 0.136 m -- an 18% spread. Cadence does not
+explain it either; the same 1.85 Hz cadence produced 1.037, 0.840, 0.670 and
+0.507 m/step in different windows. Over 300 m of walking, 18% is +/-54 m
+along-track on its own.
+
+**Carry position, which is what drives that spread.** On a walk where the
+phone was deliberately turned and swung, the |accel| deviation shifted past
+the carry-change ratio in 13 of 15 consecutive 20-second windows, with a 22x
+dynamic range end to end. The Weinberg model reads step length from exactly
+that quantity, so for a freely-handled phone it has no stable basis. This is
+also why carry-change detection now requires the shift to *persist*
+(`kCarryChangePersistenceSteps`): resetting on every gesture would leave the
+stride permanently unfitted, and PDR permanently deferring to GPS with
+nothing calibrated for the gap it exists to cover -- strictly worse than a
+slightly stale fit.
+
+Combined with the heading figures below, a hand-carried, freely-moved phone
+using IMU alone cannot reach 15 m over minutes without GPS. That is a
+property of the sensors and the carry, not of this filter's tuning. What
+closes it is changing one of those inputs: fixing the phone's position
+(armband, chest strap, pocket) so both the swing model and the device
+heading become stable, or a foot-mounted IMU where per-step ZUPT brings
+drift to 1-2% of distance travelled, or map matching, or vision.
+
 ### Heading is the remaining blocker for GPS-free accuracy
 
 With distance now handled -- the stride fits, and the step detector matches

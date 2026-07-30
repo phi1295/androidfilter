@@ -39,7 +39,13 @@ void StrideCalibrator::addStepSwing(double swingFactor) {
 
     double ratio = recentSwingMean_ / calibrationSwingMean_;
     if (ratio < 1.0) ratio = 1.0 / ratio;
-    if (ratio < kCarryChangeSwingRatio) return;
+    if (ratio < kCarryChangeSwingRatio) {
+        carryShiftSteps_ = 0;
+        return;
+    }
+    // Momentary handling clears the ratio constantly; only a sustained shift
+    // is a change of carry. See kCarryChangePersistenceSteps.
+    if (++carryShiftSteps_ < kCarryChangePersistenceSteps) return;
 
     // The carry changed. Discard the fit and the evidence behind it, but keep
     // the new regime's running mean -- it is already measuring the carry that
@@ -49,6 +55,7 @@ void StrideCalibrator::addStepSwing(double swingFactor) {
     reset();
     recentSwingMean_ = newRegimeMean;
     recentSwingSteps_ = kSwingRegimeSteps;
+    carryShiftSteps_ = 0;
 }
 
 void StrideCalibrator::startSegment(double east, double north, bool haveBearing) {
@@ -105,9 +112,14 @@ bool StrideCalibrator::onFix(double east, double north, double horizontalAccurac
             // carry, not a calibration -- see scalePinnedAtLimit().
             pinned_ = fitted <= kMinScale || fitted >= kMaxScale;
             calibrated_ = !pinned_ && totalDistanceMeters_ >= kMinDistanceForConfidenceMeters;
-            // Snapshot the carry this fit belongs to, so a later change of
-            // carry can be recognised as one.
-            if (calibrated_) calibrationSwingMean_ = recentSwingMean_;
+            // Snapshot the carry this fit belongs to, once, so a later
+            // change can be recognised as one. Deliberately not refreshed on
+            // every accepted segment: segments close every 15-60 m, so a
+            // reference that followed them would track the very drift it is
+            // meant to detect and the ratio would never open up.
+            if (calibrated_ && calibrationSwingMean_ <= 0.0) {
+                calibrationSwingMean_ = recentSwingMean_;
+            }
         }
     }
 

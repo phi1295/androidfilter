@@ -126,6 +126,21 @@ public:
     // stands down to GPS until a fresh fit is earned.
     static constexpr double kCarryChangeSwingRatio = 1.25;
     static constexpr int kSwingRegimeSteps = 30; // averaging window, ~15 s of walking
+    // How long the shift must persist before the fit is discarded.
+    //
+    // Without this, the detector thrashes for anyone who handles their phone
+    // while walking -- which is the normal case, not an edge case. A logged
+    // walk where the phone was deliberately turned and swung showed the
+    // swing regime shifting past the ratio in 13 of 15 consecutive 20-second
+    // windows, with a 22x dynamic range end to end. Resetting on each of
+    // those would leave the stride permanently unfitted, so PDR would
+    // permanently defer to GPS and have nothing calibrated for the gap it
+    // exists to cover -- strictly worse than keeping a slightly stale fit.
+    //
+    // A genuine change of carry (into a pocket, out of a bag) persists;
+    // gesturing with the phone does not. Requiring the shift to hold for
+    // this many consecutive steps keeps the first and discards the second.
+    static constexpr int kCarryChangePersistenceSteps = 40;
     // Must match kWeinbergStepLengthConstant in sensor_engine.cpp: the swing
     // factors fed in here are unscaled, so this converts them to metres.
     static constexpr double kStepLengthConstant = 0.5;
@@ -154,6 +169,8 @@ private:
     double recentSwingMean_ = 0.0;
     int recentSwingSteps_ = 0;
     double calibrationSwingMean_ = 0.0;
+    // Consecutive steps for which the regime has sat past the ratio.
+    int carryShiftSteps_ = 0;
 };
 
 } // namespace androidfilter

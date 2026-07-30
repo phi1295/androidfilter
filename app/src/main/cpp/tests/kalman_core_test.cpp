@@ -901,8 +901,10 @@ void testStrideCalibratorDetectsAChangeOfCarryPosition() {
         return;
     }
     // Phone moves to a carry transmitting 60% of the swing -- a 1.67x shift,
-    // past kCarryChangeSwingRatio once averaged.
-    walkRouteWithCarry(calibrator, 1.0, 50.0, 2, /*swingMultiplier=*/0.6);
+    // past kCarryChangeSwingRatio once averaged. Walked far enough to clear
+    // kCarryChangePersistenceSteps as well: a change that does not persist is
+    // deliberately ignored, so a short burst here would be testing nothing.
+    walkRouteWithCarry(calibrator, 1.0, 50.0, 4, /*swingMultiplier=*/0.6);
     if (calibrator.calibrated()) {
         std::fprintf(stderr,
             "FAIL: stride still reported as calibrated after the carry changed\n");
@@ -933,7 +935,7 @@ void testStrideCalibratorRefitsInTheNewCarryPosition() {
     // Discarding the fit is only half the job -- it has to earn a new one.
     androidfilter::StrideCalibrator calibrator;
     walkRouteWithCarry(calibrator, 1.0, 50.0, 8, 1.0);
-    walkRouteWithCarry(calibrator, 1.0, 50.0, 2, 0.6);   // carry change, fit discarded
+    walkRouteWithCarry(calibrator, 1.0, 50.0, 4, 0.6);   // carry change, fit discarded
     walkRouteWithCarry(calibrator, 1.0, 50.0, 8, 0.6);   // keep walking in the new carry
     if (!calibrator.calibrated()) {
         std::fprintf(stderr, "FAIL: never recalibrated after the carry change\n");
