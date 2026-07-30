@@ -22,3 +22,30 @@ app -- it's much faster than round-tripping through Gradle/CMake/an
 emulator.
 
 Not wired into the Gradle/CMake build; it's a standalone developer check.
+
+## Replaying a logged session
+
+`replay_session.cpp` drives the same filter classes over a recorded session
+directory (the CSVs the in-app logger writes), so a change can be measured
+against real walking instead of a synthetic signal:
+
+```sh
+g++ -std=c++17 -O2 -Wall -Wextra \
+  tests/replay_session.cpp \
+  kalman_filter.cpp attitude_estimator.cpp geo_utils.cpp pdr_utils.cpp \
+  heading_estimator.cpp stride_calibrator.cpp step_detector.cpp \
+  device_heading_offset.cpp \
+  -o /tmp/replay
+/tmp/replay path/to/session_20260730_163830 > track.csv
+```
+
+It needs `accelerometer.csv` and `gps_fix.csv` at minimum; `rotation_vector.csv`
+and `step_detector.csv` are used when present. The track goes to stdout, a
+one-line summary (fixes accepted, steps that drove PDR, ZUPT count) to stderr.
+
+The orchestration **mirrors** `SensorEngine` rather than sharing code with it --
+that loop is bound to the NDK sensor queue and cannot be linked on a desktop,
+and the constants are duplicated for the same reason. A replay result is
+therefore evidence about the filter, not proof about the shipped app, and the
+two can drift apart. Check the constants against `sensor_engine.cpp` when a
+replay result disagrees with what a device produced.
