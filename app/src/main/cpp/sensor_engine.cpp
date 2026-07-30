@@ -95,6 +95,11 @@ constexpr double kInitialAccelBiasStdDev = 0.1; // m/s^2, 1-sigma; a plausible u
 constexpr double kVarianceTimeConstantSeconds = 0.3; // smoothing window for the |accel| variance estimate
 constexpr double kStationaryVarianceThreshold = 0.35; // (m/s^2)^2; below this, treat the device as quiescent
 constexpr double kStationaryMinDurationSeconds = 0.75; // sustained quiescence required before triggering
+// Sustained motion required to *leave* the stationary state, making the flag
+// hysteretic rather than instantaneous. Shorter than the entry requirement --
+// this only has to outlast a momentary spike, not confirm quiescence -- and
+// far shorter than a stride, so it cannot delay recognising a real walk.
+constexpr double kStationaryExitDurationSeconds = 0.4;
 constexpr double kZuptIntervalSeconds = 0.2; // minimum gap between ZUPT corrections (they're not iid faster than this)
 constexpr double kZuptVelocityStdDev = 0.08; // m/s, 1-sigma confidence in the "velocity is zero" pseudo-measurement
 
@@ -223,6 +228,28 @@ constexpr double kGpsAuthorityBlendGain = 0.3;
 // long with the sensor enabled and not one step has arrived, something is
 // wrong with the sensor, not with the tuning.
 constexpr double kStepDetectorSilenceWarningSeconds = 60.0;
+
+// How long the platform's TYPE_STEP_DETECTOR may go quiet before our own
+// accelerometer detector takes over driving PDR.
+//
+// Prefer the platform sensor *when it is actually delivering*. It is tuned
+// by the OEM against that specific device's accelerometer and carry
+// characteristics, which is work we cannot match from an app, and a logged
+// walk with it working produced notably regular step intervals (median
+// 0.56 s, p10 0.50, p90 0.64). Our detector exists because it frequently
+// delivers nothing at all -- silently, for reasons an app cannot see (see
+// step_detector.h) -- not because it is bad when it works.
+//
+// So: whichever is producing steps drives PDR, with the platform winning
+// while both are. Both are always logged with their source, so a session
+// still shows exactly what each one saw. Never both at once -- that would
+// double-count every footfall, halving the step interval and doubling the
+// implied speed.
+//
+// 3 s is several strides at any walking cadence, so an ordinary gap between
+// footfalls never triggers a handover, while a sensor that has genuinely
+// stopped is picked up within a few steps rather than a minute.
+constexpr double kPlatformStepTrustSeconds = 3.0;
 
 constexpr double kPdrSuppressionAfterGpsSeconds = 5.0;
 // Deliberately generous. This is not "is the fix good?" but "is GPS present
@@ -806,7 +833,12 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
     double accelMagnitudeMeanSq = kGravityMetersPerSecondSquared * kGravityMetersPerSecondSquared;
     int64_t lastVarianceTimestampNs = 0;
     int64_t belowVarianceThresholdSinceNs = 0;
+    // Counterpart used for the asymmetric exit below: how long the variance
+    // has been continuously *above* the threshold.
+    int64_t aboveVarianceThresholdSinceNs = 0;
     int64_t lastStepTimestampNs = 0;
+    // Most recent platform step, for the handover in kPlatformStepTrustSeconds.
+    int64_t lastPlatformStepNs = 0;
     int64_t lastZuptTimestampNs = 0;
     int64_t lastGapWarningNs = 0;
 
@@ -1005,16 +1037,13 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                     break;
                 }
                 case ASENSOR_TYPE_STEP_DETECTOR: {
-                    // Recorded and counted, but deliberately NOT acted on:
-                    // PDR is driven by our own accelerometer detector in the
-                    // ACCELEROMETER case below. This sensor is kept enabled
-                    // only so a session can show whether it fires at all and
-                    // how its cadence compares -- see step_detector.h for why
-                    // it stopped being trusted as the source of truth.
-                    // Feeding both would also double-count every footfall,
-                    // halving the step interval and doubling implied speed.
+                    // The preferred source while it is delivering -- see
+                    // kPlatformStepTrustSeconds. Always logged, whether or
+                    // not it is the one driving PDR.
                     logger_.logStepEvent(event.timestamp, "platform");
                     ++diagPlatformStepCount_;
+                    lastPlatformStepNs = event.timestamp;
+                    handleStep(event.timestamp);
                     break;
                 }
                 case ASENSOR_TYPE_PRESSURE: {
@@ -1059,6 +1088,14 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                     // swing window.
                     bool stepDetected = stepDetector_.addSample(event.timestamp, magnitude);
                     if (stepDetected) logger_.logStepEvent(event.timestamp, "accel");
+                    // Drives PDR only while the platform sensor is silent, so
+                    // the two can never both count the same footfall. Logged
+                    // either way, so a session shows what both saw.
+                    bool platformStepsFlowing =
+                        lastPlatformStepNs != 0 &&
+                        static_cast<double>(event.timestamp - lastPlatformStepNs) / 1e9 <
+                            kPlatformStepTrustSeconds;
+                    bool driveFromOurDetector = stepDetected && !platformStepsFlowing;
 
                     double varianceDt = lastVarianceTimestampNs == 0
                         ? 0.0
@@ -1073,8 +1110,27 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
 
                     if (variance < kStationaryVarianceThreshold) {
                         if (belowVarianceThresholdSinceNs == 0) belowVarianceThresholdSinceNs = event.timestamp;
+                        aboveVarianceThresholdSinceNs = 0;
                     } else {
-                        belowVarianceThresholdSinceNs = 0;
+                        // Leaving the stationary state is deliberately harder
+                        // than entering it. A single variance spike is not
+                        // evidence of walking: shifting grip, or glancing at
+                        // the screen, briefly clears the threshold while its
+                        // owner has not moved at all. Treating each of those
+                        // as motion is what let false steps through -- on a
+                        // logged 9 s standstill only 140 of 180 rows were
+                        // flagged stationary, and the 4 spurious steps that
+                        // drove the position 4.6 m landed in the 22% of rows
+                        // that were not. Real walking clears the threshold
+                        // continuously, so requiring it to persist costs
+                        // nothing there.
+                        if (aboveVarianceThresholdSinceNs == 0) {
+                            aboveVarianceThresholdSinceNs = event.timestamp;
+                        }
+                        if (static_cast<double>(event.timestamp - aboveVarianceThresholdSinceNs) / 1e9 >=
+                            kStationaryExitDurationSeconds) {
+                            belowVarianceThresholdSinceNs = 0;
+                        }
                     }
 
                     bool quiescentLongEnough = belowVarianceThresholdSinceNs != 0 &&
@@ -1152,7 +1208,7 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                         // completed it. handleStep resets the window, so the
                         // next step's swing starts accumulating cleanly from
                         // the following sample.
-                        if (stepDetected) handleStep(event.timestamp);
+                        if (driveFromOurDetector) handleStep(event.timestamp);
 
                         double dt = lastAccelTimestampNs_ == 0
                             ? 0.0

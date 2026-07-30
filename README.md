@@ -204,6 +204,45 @@ divides by, and a filter that understates its own uncertainty will reject
 the evidence that would have corrected it.** Gating needs an escape that
 restores gain, not just one that waives the test.
 
+### Step source: platform preferred, ours as fallback
+
+Both detectors run; whichever is producing steps drives PDR, with the
+platform's TYPE_STEP_DETECTOR winning while both are (see
+`kPlatformStepTrustSeconds`). Never both at once -- that would double-count
+every footfall, halving the step interval and doubling implied speed.
+
+The platform sensor is preferred *when it delivers* because the OEM tunes it
+against that specific device, which an app cannot match: a logged walk with
+it working showed very regular step intervals (median 0.56 s, p10 0.50,
+p90 0.64). `StepDetector` exists because it frequently delivers nothing at
+all, silently -- not because it is bad when it works. Both sources are always
+logged with their `source`, so a session shows exactly what each one saw.
+
+That fallback ordering also contains a known weakness in our own detector.
+Simulated standing still while *holding* the phone -- hand tremor and
+postural sway, not a phone on a desk -- produced 104-185 false steps in five
+minutes. Threshold amplitude alone cannot separate the two cases, because a
+stabilised phone's walking signal is genuinely the same size as an
+unstabilised phone's fidgeting; what separates them is rhythm. A
+cadence-consistency test removes the false steps completely (0 in every
+configuration tried) at about 1% cost to in-hand walking, but under
+simulated interference it also suppressed the held-in-front walk entirely.
+That simulation is not trusted enough to tune against -- real logged step
+intervals are far more regular than it predicts -- so the change is being
+held until an accelerometer stream from a real walk can settle it.
+
+### Standing still is not the absence of motion
+
+Leaving the stationary state is deliberately harder than entering it
+(`kStationaryExitDurationSeconds`). A single variance spike is not evidence
+of walking: shifting grip, or glancing at the screen, briefly clears the
+threshold while its owner has not moved. On a logged 9-second standstill
+only 140 of 180 filter rows were flagged stationary, and the 4 spurious
+steps that drove the reported position 4.6 m all landed in the 22% that were
+not -- the step-discard-while-quiescent guard was in place and simply was not
+armed at the moment it was needed. Real walking clears the threshold
+continuously, so requiring it to persist costs nothing there.
+
 ### Carry position is a first-class parameter
 
 Testing is done with the phone held out in front and watched while walking,
