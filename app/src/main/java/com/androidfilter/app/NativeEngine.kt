@@ -59,7 +59,8 @@ object NativeEngine {
      * Internal state for diagnosis, as
      * [accelVariance, stationaryVarianceThreshold, stationary(0/1),
      *  secondsSinceZupt, secondsSinceStep, lastGpsSpeedMps,
-     *  pdrSuppressed(0/1), accelSampleIntervalSeconds].
+     *  pdrSuppressed(0/1), accelSampleIntervalSeconds,
+     *  lastGpsAccuracyMeters, secondsSinceGoodGpsFix].
      *
      * Deliberately outside [PositionUpdate] and the AIDL surface: this exists
      * to explain *this* app's behaviour, not to be consumed by other apps.

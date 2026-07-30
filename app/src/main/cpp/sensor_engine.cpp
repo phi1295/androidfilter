@@ -359,6 +359,7 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
     // heuristic, since GPS vertical accuracy is typically 2-3x worse than
     // horizontal.
     double horiz = std::max(1.0, static_cast<double>(horizontalAccuracyMeters));
+    diagLastGpsAccuracyMeters_ = horiz;
     double vert = hasVerticalAccuracy ? std::max(1.0, static_cast<double>(verticalAccuracyMeters)) : horiz * 2.5;
     Vector3 positionStdDev{horiz, horiz, vert};
 
@@ -546,13 +547,22 @@ EngineDiagnostics SensorEngine::diagnostics() const {
     d.stationary = diagStationary_;
     d.accelSampleIntervalSeconds = diagAccelSampleIntervalSeconds_;
     d.lastGpsSpeedMps = diagLastGpsSpeedMps_;
+    d.lastGpsAccuracyMeters = diagLastGpsAccuracyMeters_;
+    // lastGoodGpsFixNs_ is stamped with monotonicNowNs() (CLOCK_BOOTTIME) in
+    // onGpsFix, not with an accelerometer event timestamp, so it's compared
+    // against a fresh read of that same clock rather than diagNowNs_ (which
+    // tracks the sensor-event timeline and could plausibly drift from it on
+    // a device where sensor timestamps aren't true CLOCK_BOOTTIME).
+    int64_t nowForGps = monotonicNowNs();
+    d.secondsSinceGoodGpsFix = (lastGoodGpsFixNs_ == 0)
+        ? -1.0
+        : static_cast<double>(nowForGps - lastGoodGpsFixNs_) / 1e9;
     // Evaluated live rather than latched during step handling. Written only
     // when a step is processed, it went stale exactly when it was most worth
     // reading -- standing still produces no steps, so the flag would report
     // whatever an earlier walk had left behind.
-    d.pdrSuppressed = lastGoodGpsFixNs_ != 0 && diagNowNs_ != 0 &&
-        static_cast<double>(diagNowNs_ - lastGoodGpsFixNs_) / 1e9 <
-            kPdrSuppressionAfterGpsSeconds &&
+    d.pdrSuppressed = lastGoodGpsFixNs_ != 0 &&
+        d.secondsSinceGoodGpsFix < kPdrSuppressionAfterGpsSeconds &&
         !strideCalibrator_.calibrated();
     // Ages are measured against the newest accelerometer timestamp rather
     // than a fresh clock read, so they stay on the same timeline as the

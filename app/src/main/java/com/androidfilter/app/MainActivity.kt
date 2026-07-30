@@ -318,23 +318,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Shows the stationary-detection chain directly, because "it says I'm
-     * moving while I'm standing still" cannot be attributed from the outside:
-     * whether stationarity was never detected, or was detected and ZUPT
-     * still failed to hold velocity, look identical. Reading `var` against
-     * `thr` answers the first question, and `zupt` (seconds since it last
-     * fired) answers the second.
+     * Shows the stationary-detection and PDR-suppression chains directly,
+     * because both are unattributable from the outside. "It says I'm moving
+     * while standing still" could be stationarity never detected, or detected
+     * with ZUPT still failing to hold velocity -- `var` against `thr`
+     * answers the first, `zupt` (seconds since it last fired) the second.
+     * "PDR active while stride is still learning" (the combination that
+     * actively hurts accuracy) could mean GPS genuinely isn't accurate enough
+     * to count as "good" (`gpsAcc` against the 40 m suppression threshold),
+     * or that no good fix has landed recently (`goodFix`), or -- if neither
+     * explains it -- a bug in the suppression condition itself.
      */
     private fun diagnosticsLine(): String {
         val d = NativeEngine.nativeGetDiagnostics()
-        if (d.size < 8) return ""
+        if (d.size < 10) return ""
         val stationary = if (d[2] != 0.0) "STILL" else "moving"
         val zupt = if (d[3] < 0) "never" else String.format("%.1fs", d[3])
         val step = if (d[4] < 0) "never" else String.format("%.1fs", d[4])
         val gpsSpeed = if (d[5] < 0) "n/a" else String.format("%.2f", d[5])
         val pdr = if (d[6] != 0.0) "suppressed" else "active"
-        return "var %.3f/%.2f %s  zupt %s  step %s  gpsSpd %s  pdr %s  imu %.0fHz".format(
-            d[0], d[1], stationary, zupt, step, gpsSpeed, pdr,
+        val gpsAcc = if (d[8] < 0) "n/a" else String.format("%.0fm", d[8])
+        val goodFix = if (d[9] < 0) "never" else String.format("%.1fs", d[9])
+        return ("var %.3f/%.2f %s  zupt %s  step %s  gpsSpd %s  pdr %s  " +
+            "gpsAcc %s  goodFix %s  imu %.0fHz").format(
+            d[0], d[1], stationary, zupt, step, gpsSpeed, pdr, gpsAcc, goodFix,
             if (d[7] > 0) 1.0 / d[7] else 0.0,
         )
     }

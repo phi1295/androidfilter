@@ -76,7 +76,7 @@ Java_com_androidfilter_app_NativeEngine_nativeOnGpsFix(
 // Returns internal diagnostic state as
 // [accelVariance, stationaryVarianceThreshold, stationary(0/1),
 //  secondsSinceZupt, secondsSinceStep, lastGpsSpeedMps, pdrSuppressed(0/1),
-//  accelSampleIntervalSeconds].
+//  accelSampleIntervalSeconds, lastGpsAccuracyMeters, secondsSinceGoodGpsFix].
 // Deliberately not part of PositionUpdate: this is for diagnosing this app,
 // not for the cross-process API other apps consume.
 extern "C" JNIEXPORT jdoubleArray JNICALL
@@ -86,7 +86,7 @@ Java_com_androidfilter_app_NativeEngine_nativeGetDiagnostics(JNIEnv* env, jobjec
         std::lock_guard<std::mutex> lock(gEngineMutex);
         if (gEngine) d = gEngine->diagnostics();
     }
-    double values[8] = {
+    double values[10] = {
         d.accelVariance,
         d.stationaryVarianceThreshold,
         d.stationary ? 1.0 : 0.0,
@@ -95,9 +95,11 @@ Java_com_androidfilter_app_NativeEngine_nativeGetDiagnostics(JNIEnv* env, jobjec
         d.lastGpsSpeedMps,
         d.pdrSuppressed ? 1.0 : 0.0,
         d.accelSampleIntervalSeconds,
+        d.lastGpsAccuracyMeters,
+        d.secondsSinceGoodGpsFix,
     };
-    jdoubleArray result = env->NewDoubleArray(8);
-    env->SetDoubleArrayRegion(result, 0, 8, values);
+    jdoubleArray result = env->NewDoubleArray(10);
+    env->SetDoubleArrayRegion(result, 0, 10, values);
     return result;
 }
 

@@ -75,6 +75,19 @@ struct EngineDiagnostics {
     double lastGpsSpeedMps = -1.0;
     // Whether PDR's velocity correction is currently standing down for GPS.
     bool pdrSuppressed = false;
+    // Horizontal accuracy (metres) the most recent GPS fix reported, or -1 if
+    // none yet -- regardless of whether that fix was accepted or accurate
+    // enough to count as "good". Compare against
+    // kMaxHorizontalAccuracyForPdrSuppressionMeters (40m) to tell "GPS is
+    // simply never accurate enough on this device/environment" apart from
+    // other reasons PDR might not be suppressed.
+    double lastGpsAccuracyMeters = -1.0;
+    // Seconds since the last fix that was BOTH accepted by the outlier gate
+    // AND accurate enough to count as "good" (the condition that actually
+    // drives PDR suppression and GPS-authoritative reporting), or -1 if none
+    // yet this session. Distinguishes "no good fix recently" from "PDR
+    // suppression's own logic is wrong" as the reason PDR shows active.
+    double secondsSinceGoodGpsFix = -1.0;
     // Measured accelerometer sample interval, to confirm the IMU is actually
     // delivering at the rate the variance estimator assumes.
     double accelSampleIntervalSeconds = 0.0;
@@ -227,6 +240,7 @@ private:
     int64_t diagLastStepNs_ = 0;
     int64_t diagNowNs_ = 0;
     double diagLastGpsSpeedMps_ = -1.0;
+    double diagLastGpsAccuracyMeters_ = -1.0;
 
     // GPS-authoritative reporting. The *internal* filter state is left
     // untouched -- it still fuses normally, and is what feeds the stride
