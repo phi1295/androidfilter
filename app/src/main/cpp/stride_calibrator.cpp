@@ -63,7 +63,6 @@ void StrideCalibrator::startSegment(double east, double north, bool haveBearing)
     segmentStartNorth_ = north;
     haveSegment_ = true;
     haveSegmentBearing_ = haveBearing;
-    segmentTurnRad_ = 0.0;
     segmentRawSwing_ = 0.0;
 }
 
@@ -71,16 +70,22 @@ bool StrideCalibrator::onFix(double east, double north, double horizontalAccurac
                              bool haveBearing, double bearingRad) {
     if (!haveSegment_) {
         startSegment(east, north, haveBearing);
-        if (haveBearing) segmentLastBearingRad_ = bearingRad;
+        if (haveBearing) segmentStartBearingRad_ = bearingRad;
         return false;
     }
 
+    // Net turn since the segment began -- see kSegmentTurnThresholdRad for
+    // why this is not accumulated fix to fix.
+    double segmentTurnRad = 0.0;
     if (haveBearing) {
         if (haveSegmentBearing_) {
-            segmentTurnRad_ += std::fabs(wrapAngleToPi(bearingRad - segmentLastBearingRad_));
+            segmentTurnRad = std::fabs(wrapAngleToPi(bearingRad - segmentStartBearingRad_));
+        } else {
+            // First bearing this segment has seen: it defines the reference,
+            // and contributes no turn of its own.
+            segmentStartBearingRad_ = bearingRad;
+            haveSegmentBearing_ = true;
         }
-        segmentLastBearingRad_ = bearingRad;
-        haveSegmentBearing_ = true;
     }
 
     double dx = east - segmentStartEast_;
@@ -91,7 +96,7 @@ bool StrideCalibrator::onFix(double east, double north, double horizontalAccurac
     // scheme, and why no straight-line walking has to be requested. The
     // distance cap catches gradual curvature that never trips the turn
     // threshold on any single fix.
-    bool turned = segmentTurnRad_ >= kSegmentTurnThresholdRad;
+    bool turned = segmentTurnRad >= kSegmentTurnThresholdRad;
     bool capped = segmentDistance >= kMaxSegmentDistanceMeters;
     if (!turned && !capped) return false;
 
@@ -127,7 +132,7 @@ bool StrideCalibrator::onFix(double east, double north, double horizontalAccurac
     // stop, a poor fix, a turn taken in a few steps) has no bearing on the
     // next stretch of walking.
     startSegment(east, north, haveBearing);
-    if (haveBearing) segmentLastBearingRad_ = bearingRad;
+    if (haveBearing) segmentStartBearingRad_ = bearingRad;
     return accepted;
 }
 

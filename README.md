@@ -309,6 +309,41 @@ same time, since the old value was partly compensating for the understated
 re-derive it from logged innovations now that there is a correct covariance
 to fit against.
 
+### Calibration was measuring GPS noise as turns
+
+Turn-bounded segmentation is what lets the stride be fitted without asking
+anyone to walk in a straight line (see above). But the turn was accumulated
+as a *running total of absolute per-fix bearing changes*, and GPS course
+jitters by a median of 3.4 degrees per fix even when the walker is going
+dead straight. That total reaches the 20-degree threshold in under three
+fixes -- roughly 4 m -- closing a segment that then fails the 15 m minimum
+and is discarded.
+
+On a logged walk: **81 of 82 segments closed on a "turn" while walking
+straight, and 79 of 82 were thrown away for being too short.** Median segment
+length 5.8 m. It was measuring noise, not turns.
+
+The turn is now the *net* change from the bearing the segment started at,
+which is immune to zero-mean jitter and still captures a real turn -- a turn
+changes the bearing and keeps it changed. Replayed across three logged walks:
+
+| session | accepted distance, summed | accepted distance, net |
+|---|---|---|
+| 5 | 36 m | 88 m |
+| 6 | 19 m | 133 m |
+| 7 | 165 m | 470 m |
+
+That threshold matters twice over, because 100 m of accepted segment
+distance is also what makes `calibrated()` true -- and `StrideCalibration`
+only persists a scale once it *is* calibrated. So the same bug meant nothing
+was ever written to disk, and every session restarted from the population
+default. Both symptoms, one cause: calibration taking six minutes within a
+session, and never being there at the start of the next one.
+
+(`StrideCalibration.MAX_SCALE` was also still 2.0 after the native ceiling
+moved to 3.0, which would have truncated a legitimate fit on the way to disk
+and again on the way back.)
+
 ### The stride calibration had a runaway
 
 A step whose implied speed exceeds `kMaxPlausiblePdrSpeedMps` is discarded as

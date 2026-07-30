@@ -87,6 +87,23 @@ public:
 
     // Tuning, exposed so callers and tests can reason about the thresholds
     // rather than rediscovering them.
+    // A segment closes when the direction of travel has changed by this much
+    // *net*, measured from the bearing the segment started at.
+    //
+    // Net, not the sum of per-fix changes, which is what this used to
+    // accumulate. GPS course jitters by a median of 3.4 degrees per fix while
+    // walking in a straight line, so a running total of absolute changes
+    // reaches 20 degrees in under three fixes -- roughly 4 m -- and closes a
+    // segment that then fails kMinSegmentDistanceMeters and is discarded. It
+    // was measuring noise, not turns: on a logged walk, 81 of 82 segments
+    // closed on a "turn" while the walker went straight, 79 of 82 were thrown
+    // away for being too short, and the median segment ran 5.8 m.
+    //
+    // Net change is immune to zero-mean jitter and still captures a real
+    // turn, which by definition changes the bearing and keeps it changed.
+    // Replayed across three logged walks it raises the accepted distance from
+    // 36/19/165 m to 88/133/470 m -- the difference between never reaching
+    // the confidence threshold and reaching it several times over.
     static constexpr double kSegmentTurnThresholdRad = 0.35;   // ~20 degrees closes a segment
     static constexpr double kMinSegmentDistanceMeters = 15.0;  // below this it's noise, not signal
     static constexpr double kMaxSegmentDistanceMeters = 60.0;  // bounds un-noticed curvature
@@ -152,8 +169,9 @@ private:
     double segmentStartEast_ = 0.0;
     double segmentStartNorth_ = 0.0;
     bool haveSegmentBearing_ = false;
-    double segmentLastBearingRad_ = 0.0;
-    double segmentTurnRad_ = 0.0;
+    // The bearing the current segment began at; the turn is measured against
+    // this rather than accumulated fix to fix.
+    double segmentStartBearingRad_ = 0.0;
     double segmentRawSwing_ = 0.0;
 
     // Least squares through the origin: gpsDistance = scale * pdrDistance.

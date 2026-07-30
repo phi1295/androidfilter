@@ -23,9 +23,14 @@ object StrideCalibration {
     private const val KEY_SCALE = "step_length_scale"
     private const val KEY_CALIBRATED = "calibrated"
 
-    /** Matches kMinStepLengthScale/kMaxStepLengthScale in sensor_engine.cpp. */
+    /**
+     * Must match kMinScale/kMaxScale in stride_calibrator.h. Clamping here to
+     * a narrower range than the native side silently truncates a legitimate
+     * fit on the way to disk and again on the way back -- which is what a
+     * stale 2.0 did once the native ceiling moved to 3.0.
+     */
     private const val MIN_SCALE = 0.5
-    private const val MAX_SCALE = 2.0
+    private const val MAX_SCALE = 3.0
 
     fun scale(context: Context): Double =
         prefs(context).getFloat(KEY_SCALE, 1.0f).toDouble().coerceIn(MIN_SCALE, MAX_SCALE)

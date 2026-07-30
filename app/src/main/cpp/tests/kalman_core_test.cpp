@@ -948,6 +948,68 @@ void testStrideCalibratorRefitsInTheNewCarryPosition() {
     expectNear(calibrator.scale(), 1.0 / 0.6, 0.20, "stride refitted in the new carry position");
 }
 
+void testStrideCalibratorSegmentsSurviveNoisyGpsCourseOnAStraightWalk() {
+    // The failure this exists to prevent, and the reason calibration took
+    // more than six minutes on a real walk. GPS course jitters by a few
+    // degrees per fix even when the walker is going perfectly straight, so a
+    // turn measured as the *running total* of per-fix changes reaches the
+    // threshold within a few metres and closes a segment far too short to
+    // pass kMinSegmentDistanceMeters. On a logged walk that discarded 79 of
+    // 82 segments, and the fit never reached confidence, so nothing was ever
+    // persisted and every session restarted from the default.
+    androidfilter::StrideCalibrator calibrator;
+    const double trueScale = 1.2;
+    const double stepLength = androidfilter::StrideCalibrator::kStepLengthConstant * trueScale;
+    const double fixInterval = 1.4;
+    double north = 0.0;
+    // 300 m dead straight, with the measured 3.4 degrees median of course
+    // jitter on every fix. Deterministic so a failure is reproducible.
+    for (int i = 0; i < 215; ++i) {
+        north += fixInterval;
+        double u = std::sin(i * 12.9898) * 43758.5453;
+        double jitterRad = ((u - std::floor(u)) * 2.0 - 1.0) * 0.10; // +/-5.7 degrees
+        calibrator.addStepSwing(fixInterval / stepLength);
+        calibrator.onFix(0.0, north, /*horizontalAccuracyMeters=*/4.0,
+                         /*haveBearing=*/true, jitterRad);
+    }
+    if (!calibrator.calibrated()) {
+        std::fprintf(stderr,
+            "FAIL: 300 m of straight walking with ordinary GPS course jitter did not reach "
+            "calibration -- only %.0f m of segment distance was accepted\n",
+            calibrator.totalDistanceMeters());
+        ++gFailures;
+        return;
+    }
+    expectNear(calibrator.scale(), trueScale, 0.12 * trueScale,
+               "stride recovered from a straight walk with noisy GPS course");
+}
+
+void testStrideCalibratorStillClosesASegmentOnARealTurn() {
+    // The other half: making the turn test immune to jitter must not make it
+    // blind to turns, or a route with corners would fold path length into a
+    // single short displacement and bias the stride downwards.
+    androidfilter::StrideCalibrator calibrator;
+    const double stepLength = androidfilter::StrideCalibrator::kStepLengthConstant;
+    double east = 0.0, north = 0.0;
+    // 30 m north, then 30 m east -- a right angle well inside the 60 m cap,
+    // so only a working turn test can close the first leg.
+    for (int i = 0; i < 22; ++i) {
+        north += 1.4;
+        calibrator.addStepSwing(1.4 / stepLength);
+        calibrator.onFix(east, north, 4.0, true, 0.0);
+    }
+    bool closedOnTheTurn = false;
+    for (int i = 0; i < 22; ++i) {
+        east += 1.4;
+        calibrator.addStepSwing(1.4 / stepLength);
+        if (calibrator.onFix(east, north, 4.0, true, M_PI / 2.0)) closedOnTheTurn = true;
+    }
+    if (!closedOnTheTurn) {
+        std::fprintf(stderr, "FAIL: a 90-degree turn did not close a segment\n");
+        ++gFailures;
+    }
+}
+
 void testStrideCalibratorRecoversScaleOnARouteWithCorners() {
     // The point of turn-bounded segmentation: no straight-line walking is
     // required, so a route of 50 m legs joined by right angles must still
@@ -1828,6 +1890,8 @@ int main() {
     testHeadingEstimatorTracksATurn();
     testHeadingEstimatorNeedsAFullEnoughWindow();
     testHeadingEstimatorResetClearsResolution();
+    testStrideCalibratorSegmentsSurviveNoisyGpsCourseOnAStraightWalk();
+    testStrideCalibratorStillClosesASegmentOnARealTurn();
     testStrideCalibratorRecoversScaleOnARouteWithCorners();
     testStrideCalibratorPinnedFitDoesNotCountAsCalibrated();
     testStrideCalibratorStillAppliesAPinnedScale();
