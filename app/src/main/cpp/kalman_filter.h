@@ -67,6 +67,21 @@ public:
     // altitude, GPS-anchored -- see SensorEngine), meters.
     void updateAltitude(double altitudeMeters, double altitudeStdDev);
 
+    // Raises the position and velocity uncertainty to at least the given
+    // 1-sigma values, leaving the state estimate itself untouched.
+    //
+    // This is the response to evidence that the *state* is wrong rather than
+    // the measurements -- a run of consecutive gate rejections being the
+    // clearest such evidence. Forcing a fix through without this
+    // accomplishes very little: the Kalman gain is P/(P+R), so a filter that
+    // has convinced itself it is accurate to a metre while sitting twenty
+    // metres away moves only about a tenth of the way toward the fix, and is
+    // straight back outside the gate on the next one. Real logged walks show
+    // exactly that sawtooth -- three rejections, one forced fix, repeat --
+    // with the position never actually recovering. Inflating first restores
+    // the gain the correction needs.
+    void inflateUncertainty(double minPositionStdDev, double minVelocityStdDev);
+
     const Vector9& state() const { return x_; }
     const Matrix9& covariance() const { return P_; }
 

@@ -21,11 +21,49 @@ namespace {
 constexpr double kGravityMetersPerSecondSquared = 9.80665;
 constexpr int kSensorQueueIdent = 1;
 constexpr int32_t kFallbackSampleIntervalUs = 5000; // 200 Hz, if a sensor reports no min delay
-// Remaining accelerometer noise density *after* bias removal (KalmanFilter9D
-// separately estimates and subtracts the persistent bias itself -- see
-// below -- so this is pure sensor noise, not the old 6-state filter's
-// combined noise+bias figure).
-constexpr double kAccelNoiseStdDev = 0.08; // m/s^2
+// Process noise: how far the acceleration actually driving the *pedestrian*
+// can differ from the acceleration this phone measured.
+//
+// An earlier version set this to a fixed 0.08 m/s^2 on the reasoning that
+// KalmanFilter9D estimates the bias separately, so what is left is pure
+// sensor noise. That reasoning describes the wrong quantity. Sensor noise is
+// the smallest term here by an order of magnitude; the process noise that
+// matters is the mismatch between the phone's motion and the body's. Walking
+// bobs, swings and rotates a phone by several m/s^2 around a body that is
+// translating smoothly at about 1.4 m/s, and none of that is the pedestrian
+// accelerating. Attitude error adds to it: a 2-degree tilt error leaks
+// 9.81 * sin(2 deg) = 0.34 m/s^2 of gravity straight into the horizontal
+// plane, already four times the old figure on its own.
+//
+// Understating it is not a mild mistuning, because P feeds the innovation
+// gate. At 0.08 the filter's claimed velocity uncertainty grew by 0.08 m/s
+// per second of dead reckoning while its actual velocity error reached
+// several m/s, so it ran ~20 m from truth while reporting +/-1 m. Every
+// accurate fix then looked like a ~20-sigma outlier and was rejected, which
+// removed the only thing that could have corrected it. On a logged 307 s
+// walk that cost 180 of 308 fixes.
+//
+// So it is derived from the accelerometer instead of guessed: the rolling
+// variance of |accel| that ZUPT already computes for stationary detection is
+// exactly "how hard is this phone being shaken right now", which is the
+// physical quantity wanted. That makes the filter tight when the device is
+// still (where ZUPT should dominate) and appropriately humble while walking,
+// and it adapts across carry positions on its own rather than needing a
+// value tuned per device.
+//
+// (An earlier simulation appeared to rule process noise out, showing under
+// 0.03 m of RMS change between 0.08 and 0.8. It modelled a filter that was
+// already tracking, where Q only trades smoothing against responsiveness.
+// It never reproduced this failure, in which Q sets the gate threshold and
+// so decides whether corrections are admitted at all.)
+constexpr double kMinAccelNoiseStdDev = 0.15; // m/s^2, floor: a still phone is not noiseless
+constexpr double kMaxAccelNoiseStdDev = 3.0;  // m/s^2, ceiling: keeps one violent transient from opening the filter wide
+
+// Derives the process noise from the measured |accel| variance (see above).
+double accelNoiseStdDevFromVariance(double accelVariance) {
+    double stdDev = std::sqrt(std::max(0.0, accelVariance));
+    return std::min(kMaxAccelNoiseStdDev, std::max(kMinAccelNoiseStdDev, stdDev));
+}
 constexpr double kAttitudeCorrectionGain = 0.02; // complementary-filter blend per accel/mag sample
 constexpr double kMaxPlausibleDtSeconds = 0.5; // guards against a stale/garbage timestamp delta
 
@@ -270,6 +308,14 @@ constexpr double kGpsHeadingCorrectionGain = 0.3; // fraction of the discrepancy
 // signal that this isn't just one bad reflection.
 constexpr int kMaxConsecutiveRejectedGpsPositionFixes = 3;
 
+// Velocity uncertainty asserted when that many rejections in a row identify
+// the state as diverged. Comfortably above any pedestrian speed, because at
+// that point the filter's velocity is the least trustworthy thing it holds:
+// on the logged walk it was carrying 5-18 m/s against a true 1.3 m/s, and a
+// stale claim of confidence in that is exactly what kept the position
+// running away between fixes.
+constexpr double kDivergedVelocityStdDev = 5.0; // m/s
+
 // The origin-establishing fix itself is never gated (there's no prior state
 // to compare it against), so if *it* was inaccurate -- a "cold" first GPS
 // lock, or a stale/network-based last-known-location seed -- the fixes that
@@ -428,7 +474,35 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
     } else {
         ++positionFixesSinceOrigin_;
         bool warmingUp = positionFixesSinceOrigin_ <= kMinPositionFixesBeforeGating;
-        bool forceThrough = warmingUp || consecutiveRejectedGpsPositionFixes_ >= kMaxConsecutiveRejectedGpsPositionFixes;
+        bool diverged = consecutiveRejectedGpsPositionFixes_ >= kMaxConsecutiveRejectedGpsPositionFixes;
+        bool forceThrough = warmingUp || diverged;
+
+        if (diverged) {
+            // A run of rejections is evidence about the *estimate*, not about
+            // the fixes: several consecutive independent measurements do not
+            // all go bad at once, and the one thing they have in common is
+            // being compared against this filter. Say so in the covariance
+            // before applying the fix.
+            //
+            // Disabling the gate alone is close to useless here, because the
+            // Kalman gain is P/(P+R). A filter claiming 1 m accuracy while
+            // sitting 20 m away moves about 2 m toward a 3 m fix and is
+            // immediately outside the gate again -- which is precisely the
+            // three-rejections-then-one-forced-fix sawtooth a logged walk
+            // shows, repeating for five minutes without ever recovering.
+            // Widening first is what lets the correction actually land.
+            //
+            // Sized off this fix's own accuracy so the filter ends up
+            // trusting the fix roughly as much as the fix trusts itself,
+            // and off a walking-scale velocity, since velocity error is what
+            // put the estimate out there and it is the part no position fix
+            // can observe directly.
+            kalman_.inflateUncertainty(horiz, kDivergedVelocityStdDev);
+            LOGW("%d consecutive GPS rejections: treating the filter state as diverged and "
+                 "reopening it to this %.1fm fix rather than the fix as an outlier",
+                 consecutiveRejectedGpsPositionFixes_, horiz);
+        }
+
         bool accepted = kalman_.updatePosition(position, positionStdDev, /*gate=*/!forceThrough);
         gateEvaluated = true;
         gateAccepted = accepted;
@@ -1089,7 +1163,8 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                                 "accelerometer", dt, accelNominalIntervalSeconds, event.timestamp, lastGapWarningNs);
                         }
                         if (dt > 0.0 && dt < kMaxPlausibleDtSeconds) {
-                            kalman_.predict(accelReading, attitude_.rotationBodyToWorld(), dt, kAccelNoiseStdDev,
+                            kalman_.predict(accelReading, attitude_.rotationBodyToWorld(), dt,
+                                             accelNoiseStdDevFromVariance(variance),
                                              kAccelBiasRandomWalkStdDev, kGravityMetersPerSecondSquared);
                         }
 

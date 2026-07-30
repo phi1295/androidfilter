@@ -164,6 +164,21 @@ void KalmanFilter9D::updateAltitude(double altitudeMeters, double altitudeStdDev
     updateScalar(2, altitudeMeters, altitudeStdDev);
 }
 
+void KalmanFilter9D::inflateUncertainty(double minPositionStdDev, double minVelocityStdDev) {
+    double minPositionVariance = minPositionStdDev * minPositionStdDev;
+    double minVelocityVariance = minVelocityStdDev * minVelocityStdDev;
+    for (int i = 0; i < 3; ++i) {
+        // Only the diagonal is raised, and only upward. Zeroing the
+        // off-diagonal terms would throw away the position/velocity/bias
+        // correlations that let a position fix correct the bias driving the
+        // divergence -- which is most of why the correction is worth making.
+        // Lowering an entry would be a claim to more knowledge than before,
+        // which is never what this is called to express.
+        if (P_[i][i] < minPositionVariance) P_[i][i] = minPositionVariance;
+        if (P_[3 + i][3 + i] < minVelocityVariance) P_[3 + i][3 + i] = minVelocityVariance;
+    }
+}
+
 bool KalmanFilter9D::updateGeneric3(const Vector3& z, const Vector3& stdDev, int offset, bool gate) {
     // Innovation: y = z - H x, where H selects the 3 state components at `offset`.
     Vector3 y{};

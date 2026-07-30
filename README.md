@@ -72,9 +72,15 @@ frame, meters and m/s:
   gating, the filter just snaps straight to it, which looks like the
   reported position "teleporting." A fix that fails the test is dropped
   (logged, not applied) rather than trusted; after 3 consecutive rejections
-  the next fix is forced through regardless, so a real, large change (the
-  estimate having genuinely diverged, not a one-off bad fix) doesn't get
-  rejected forever. GPS velocity updates, ZUPT, and PDR are deliberately
+  the filter's position and velocity uncertainty are *inflated* and the next
+  fix forced through, so a real, large change (the estimate having genuinely
+  diverged, not a one-off bad fix) doesn't get rejected forever. The
+  inflation is the part that matters, and it was missing at first: the
+  Kalman gain is `P/(P+R)`, so simply disabling the gate on a filter that
+  believes it is accurate to a metre while sitting twenty metres away moves
+  it only about a tenth of the way to the fix, and it is straight back
+  outside the gate on the next one -- see "Filter divergence and gate
+  lockout" below. GPS velocity updates, ZUPT, and PDR are deliberately
   *not* gated -- ZUPT and PDR each exist specifically to correct an
   already-diverged estimate using evidence outside the state itself, so
   gating them would reject the correction exactly when it matters most; see
@@ -135,6 +141,69 @@ frame, meters and m/s:
   by `source`, and the diagnostics line reports `steps N (plat M)`, or
   `plat absent` where the device has no such sensor. Feeding both into PDR
   would double-count every footfall, so only ours drives it.
+### Filter divergence and gate lockout
+
+A 307-second logged walk in a straight line, GPS on throughout, showed the
+reported position making large jumps while the GPS itself was clean. The
+numbers separate the two cleanly:
+
+| | raw GPS | reported filter |
+|---|---|---|
+| per-sample speed, median | 1.31 m/s | 2.75 m/s |
+| per-sample speed, p90 | 1.77 m/s | 15.56 m/s |
+| per-sample speed, max | 6.65 m/s | 59.88 m/s |
+| deviation from a straight line, median | 2.9 m | 10.9 m |
+| deviation from a straight line, max | 26.6 m | 55.1 m |
+
+The GPS described a steady walk. The filter turned it into a track four
+times less straight, with excursions to 60 m/s. **180 of 308 fixes were
+rejected by the innovation gate**, and the acceptance pattern was inverted:
+fixes reporting better than 5 m accuracy were accepted 33% of the time,
+fixes reporting worse than 15 m were accepted 69% of the time. The filter
+was systematically discarding its best evidence and keeping its worst.
+
+That inversion is not a bug in the gate; it is what `d^2 = y^T (P + R)^-1 y`
+does when `P` is a lie. A precise fix has a small `R`, so a given
+disagreement produces a larger `d^2` -- correct behaviour if `P` is honest,
+because a precise measurement that disagrees really is surprising. `P`
+was not honest. The filter reported 0.5-2 m of position uncertainty while
+actually sitting a median of 14-21 m from every fix, so accurate fixes
+looked like ~20-sigma outliers and were dropped.
+
+Two causes, both fixed:
+
+- **Process noise was describing the wrong quantity.** It was set to
+  0.08 m/s^2 as "sensor noise remaining after bias removal". What the model
+  needs is the mismatch between the phone's measured acceleration and the
+  pedestrian's actual motion, which during walking is dominated by gait --
+  the phone bobs and swings by several m/s^2 around a body translating
+  smoothly at 1.4 m/s -- plus gravity leaking through attitude error, where
+  2 degrees of tilt alone contributes 0.34 m/s^2. Understating it by more
+  than an order of magnitude made `P` grow far too slowly, which is what
+  set the gate threshold impossibly tight. It is now derived per-sample from
+  the rolling |accel| variance the stationary detector already computes,
+  which is precisely "how hard is this phone being shaken right now".
+- **The escape hatch could not actually rescue the filter.** It disabled the
+  gate after 3 consecutive rejections but left `P` untouched, so the forced
+  fix barely moved the estimate and the next three were rejected again. The
+  rejection-run histogram is unambiguous: after the first minute, 54 of 83
+  acceptances came after exactly 3 rejections. Almost nothing was being
+  accepted on merit -- the sawtooth *was* the escape hatch, firing every
+  four seconds for five minutes and never recovering. A run of rejections is
+  now treated as evidence about the state rather than the measurements, and
+  the uncertainty is inflated before the fix is applied.
+
+Compounding both: PDR was offline for this walk (see the step-detection
+section), so nothing bounded velocity while walking. The filter carried
+5-18 m/s against a true 1.3 m/s, which is what drove the position out
+between fixes in the first place.
+
+The general lesson is worth stating plainly, because it cost several rounds
+of tuning: **an innovation gate is only as trustworthy as the covariance it
+divides by, and a filter that understates its own uncertainty will reject
+the evidence that would have corrected it.** Gating needs an escape that
+restores gain, not just one that waives the test.
+
 - **Step-based pedestrian dead reckoning (PDR)**: ZUPT covers being
   stopped; this covers the opposite case, actually walking/running without
   GPS, where unaided double-integration has *unbounded* speed/position

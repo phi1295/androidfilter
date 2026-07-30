@@ -1131,6 +1131,110 @@ void testWeinbergStepLengthCeilingDividedByMinIntervalExceedsPdrSpeedCeiling() {
     }
 }
 
+// --- Innovation gate, divergence recovery -------------------------------
+//
+// These cover the failure a logged 307 s walk exposed: the filter rejected
+// 180 of 308 GPS fixes, preferring the least accurate ones, and spent the
+// walk 20 m from a track its own GPS had reported correctly all along.
+
+// A filter that believes it is accurate to `positionStdDev` at the origin,
+// with `velocityStdDev` of velocity uncertainty.
+androidfilter::KalmanFilter9D confidentFilterAt(const androidfilter::Vector3& position,
+                                                double positionStdDev, double velocityStdDev) {
+    androidfilter::Vector9 state{};
+    for (int i = 0; i < 3; ++i) state[i] = position[i];
+    androidfilter::Matrix9 covariance{};
+    for (int i = 0; i < 3; ++i) covariance[i][i] = positionStdDev * positionStdDev;
+    for (int i = 3; i < 6; ++i) covariance[i][i] = velocityStdDev * velocityStdDev;
+    for (int i = 6; i < 9; ++i) covariance[i][i] = 0.01;
+    androidfilter::KalmanFilter9D filter;
+    filter.reset(state, covariance);
+    return filter;
+}
+
+// The gate's own behaviour is covered above (it correctly rejects a wildly
+// displaced fix and leaves the estimate untouched). What follows is the
+// separate question the walk raised: what happens when the gate is right
+// about the disagreement but wrong about whose fault it is.
+
+void testForcingAFixThroughWithoutInflatingBarelyMovesTheEstimate() {
+    // Documents why disabling the gate is not on its own a recovery: the
+    // Kalman gain is P/(P+R), so an over-confident filter absorbs almost
+    // none of the correction. This is the mechanism behind the observed
+    // three-rejections-then-one-forced-fix sawtooth.
+    androidfilter::KalmanFilter9D filter = confidentFilterAt({0.0, 0.0, 0.0}, 1.0, 0.5);
+    filter.updatePosition({20.0, 0.0, 0.0}, {3.0, 3.0, 5.0}, /*gate=*/false);
+    double moved = filter.position()[0];
+    if (moved > 4.0) {
+        std::fprintf(stderr,
+            "FAIL: expected an over-confident filter to absorb little of a forced fix, "
+            "but it moved %.1f m of 20 m\n", moved);
+        ++gFailures;
+    }
+}
+
+void testInflatingUncertaintyLetsAForcedFixActuallyLand() {
+    // The fix for the above. Same geometry, but the filter first admits it
+    // does not know where it is.
+    androidfilter::KalmanFilter9D filter = confidentFilterAt({0.0, 0.0, 0.0}, 1.0, 0.5);
+    filter.inflateUncertainty(/*minPositionStdDev=*/3.0, /*minVelocityStdDev=*/5.0);
+    filter.updatePosition({20.0, 0.0, 0.0}, {3.0, 3.0, 5.0}, /*gate=*/false);
+    expectNear(filter.position()[0], 10.0, 2.0,
+               "inflated filter absorbs about half of a same-accuracy fix");
+}
+
+void testInflateUncertaintyNeverLowersUncertainty() {
+    // It expresses "I know less than I claimed". Letting it lower an entry
+    // would make it a claim to know *more*, which no caller means by it.
+    androidfilter::KalmanFilter9D filter = confidentFilterAt({0.0, 0.0, 0.0}, 8.0, 6.0);
+    filter.inflateUncertainty(2.0, 1.0);
+    expectNear(filter.covariance()[0][0], 64.0, 1e-9, "inflateUncertainty leaves a wider position alone");
+    expectNear(filter.covariance()[3][3], 36.0, 1e-9, "inflateUncertainty leaves a wider velocity alone");
+}
+
+void testDivergedFilterRecoversWithinSecondsOfHonestFixes() {
+    // End to end, on the shape of the real failure: a filter 25 m out with a
+    // badly wrong velocity, fed 1 Hz fixes of 3 m accuracy. It must converge,
+    // not sawtooth. Mirrors SensorEngine::onGpsFix, including the rejection
+    // counter and the inflate-on-divergence response.
+    androidfilter::KalmanFilter9D filter = confidentFilterAt({25.0, 0.0, 0.0}, 1.0, 0.5);
+    // Velocity running away east at 6 m/s while the walker is stationary at
+    // the origin -- the logged walk carried 5-18 m/s against a true 1.3.
+    androidfilter::Vector9 state = filter.state();
+    state[3] = 6.0;
+    filter.reset(state, filter.covariance());
+
+    int consecutiveRejections = 0;
+    for (int second = 0; second < 20; ++second) {
+        // One second of dead reckoning with no accelerometer input, at the
+        // process noise a walking phone now implies.
+        androidfilter::Matrix3 identity{};
+        for (int i = 0; i < 3; ++i) identity[i][i] = 1.0;
+        // 0.3 m/s^2 of unmodelled horizontal acceleration -- the size of
+        // the gravity leak a 2-degree attitude error produces -- so the
+        // scenario keeps pushing the estimate out rather than politely
+        // holding still while it recovers.
+        filter.predict({0.3, 0.0, 9.80665}, identity, 1.0, 1.5, 0.001, 9.80665);
+
+        if (consecutiveRejections >= 3) {
+            filter.inflateUncertainty(3.0, 5.0);
+        }
+        bool accepted = filter.updatePosition({0.0, 0.0, 0.0}, {3.0, 3.0, 5.0},
+                                              /*gate=*/consecutiveRejections < 3);
+        consecutiveRejections = accepted ? 0 : consecutiveRejections + 1;
+    }
+
+    double error = std::sqrt(filter.position()[0] * filter.position()[0] +
+                             filter.position()[1] * filter.position()[1]);
+    double speed = std::sqrt(filter.velocity()[0] * filter.velocity()[0] +
+                             filter.velocity()[1] * filter.velocity()[1]);
+    // 2 m discriminates: replaying this same scenario with the old fixed
+    // 0.08 m/s^2 process noise and force-through-without-inflation leaves
+    // 4.1 m, against 0.3 m for the current pair of remedies.
+    expectNear(error, 0.0, 2.0, "diverged filter converges to the fixes within 20 s");
+    expectNear(speed, 0.0, 1.5, "diverged filter sheds its phantom velocity");
+}
+
 // --- StepDetector -------------------------------------------------------
 //
 // These exist because the platform's TYPE_STEP_DETECTOR proved unusable in
@@ -1398,6 +1502,10 @@ int main() {
     testDataLoggerRendersAbsentOptionalFieldsAsEmpty();
     testDataLoggerPreservesLatLonPrecision();
     testDataLoggerRestartClosesThePreviousSession();
+    testForcingAFixThroughWithoutInflatingBarelyMovesTheEstimate();
+    testInflatingUncertaintyLetsAForcedFixActuallyLand();
+    testInflateUncertaintyNeverLowersUncertainty();
+    testDivergedFilterRecoversWithinSecondsOfHonestFixes();
     testStepDetectorCountsSyntheticWalkingSteps();
     testStepDetectorCountIsIndependentOfSampleRate();
     testStepDetectorIgnoresAStationaryPhone();
