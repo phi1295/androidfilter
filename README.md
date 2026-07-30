@@ -265,6 +265,50 @@ trace, 61% of two-second windows clear the 2.0 anisotropy bar (median ratio
 2.37), so a dominant axis of horizontal acceleration is usually there to be
 found.
 
+### The process noise was wrong by a factor of dt
+
+This is the root cause of most of what came before it, and it went unnoticed
+through every round of tuning because no test compared two sample rates.
+
+Process noise was computed as `B * sigma^2 * B^T`, using the same control
+matrix as the state propagation. That treats the acceleration noise as a
+single impulse held constant across the step, so its contribution accumulates
+as `N * (sigma*dt)^2 = sigma^2 * dt * T` instead of `sigma^2 * T`. It is
+therefore wrong by a factor of `dt` on every block -- **four hundred fold at
+this engine's 400 Hz** -- and, being rate-dependent, it made the same filter
+differently confident on different hardware:
+
+| | velocity variance after 1 s, sigma = 1 |
+|---|---|
+| old formula at 50 Hz | 0.020 |
+| old formula at 400 Hz | 0.0025 |
+| correct | 1.0 |
+
+`Q` is now the exact discretization: `Q_pp = sigma^2 T^3/3`,
+`Q_pv = sigma^2 T^2/2`, `Q_vv = sigma^2 T`. The world-frame rotation drops
+out rather than being applied -- the noise is isotropic across the body axes
+and `R (cI) R^T = cI` for orthogonal `R`.
+
+A single symptom explains the whole history: `P` was so small that the Kalman
+gain on every correction was near zero. On a logged walk the filter carried
+0.73 m/s against a GPS-reported 1.31 while claiming about +/-0.13 m/s of
+velocity uncertainty; a GPS velocity update that disagreed by 0.64 m/s moved
+it by 0.06. The innovation gate rejecting 58% of good fixes, the
+"force-through" escape hatch that barely moved the estimate, PDR corrections
+producing no measurable velocity change at all -- all one bug.
+
+Three tests now cover it, one of which would have caught it: velocity
+variance after a second of dead reckoning must be the same at 50 Hz and
+400 Hz, must equal `sigma^2 T` in absolute terms, and position variance must
+grow as `T^3`.
+
+The adaptive process-noise ceiling came down from 3.0 to 1.0 m/s^2 at the
+same time, since the old value was partly compensating for the understated
+`Q` and would now overshoot in the opposite direction. See
+`kMaxAccelNoiseStdDev` for why the physics puts it near 1.0, and for how to
+re-derive it from logged innovations now that there is a correct covariance
+to fit against.
+
 ### The stride calibration had a runaway
 
 A step whose implied speed exceeds `kMaxPlausiblePdrSpeedMps` is discarded as

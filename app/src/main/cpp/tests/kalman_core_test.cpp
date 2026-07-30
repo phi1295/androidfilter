@@ -1294,6 +1294,81 @@ void testWeinbergStepLengthCeilingDividedByMinIntervalExceedsPdrSpeedCeiling() {
     }
 }
 
+// --- Process noise discretization ---------------------------------------
+
+// Propagates a filter for `seconds` at `rateHz` with no measurements and no
+// acceleration, and returns the resulting velocity variance on one axis.
+double velocityVarianceAfterDeadReckoning(double seconds, double rateHz, double accelNoiseStdDev) {
+    androidfilter::KalmanFilter9D filter;
+    androidfilter::Vector9 state{};
+    androidfilter::Matrix9 covariance{}; // start from exactly zero knowledge growth
+    filter.reset(state, covariance);
+    androidfilter::Matrix3 identity{};
+    for (int i = 0; i < 3; ++i) identity[i][i] = 1.0;
+    double dt = 1.0 / rateHz;
+    for (int i = 0; i < static_cast<int>(seconds * rateHz); ++i) {
+        filter.predict({0.0, 0.0, 9.80665}, identity, dt, accelNoiseStdDev, 0.0, 9.80665);
+    }
+    return filter.covariance()[3][3];
+}
+
+void testProcessNoiseIsIndependentOfTheSampleRate() {
+    // The bug this exists to prevent, which cost more debugging than anything
+    // else in this project. Process noise was computed as B * sigma^2 * B^T,
+    // which treats the noise as an impulse held constant across the step and
+    // accumulates as sigma^2 * dt * T rather than sigma^2 * T. It is
+    // therefore wrong by a factor of dt -- four hundred fold at this engine's
+    // 400 Hz -- and, being rate-dependent, it made the same filter
+    // differently confident on different hardware.
+    //
+    // Every unit test passed throughout, because none of them compared two
+    // sample rates. This one does.
+    double slow = velocityVarianceAfterDeadReckoning(1.0, 50.0, 1.0);
+    double fast = velocityVarianceAfterDeadReckoning(1.0, 400.0, 1.0);
+    if (slow <= 0.0 || fast <= 0.0) {
+        std::fprintf(stderr, "FAIL: process noise contributed nothing at all\n");
+        ++gFailures;
+        return;
+    }
+    double ratio = slow / fast;
+    if (std::fabs(ratio - 1.0) > 0.02) {
+        std::fprintf(stderr,
+            "FAIL: velocity variance after 1 s of dead reckoning depends on the sample rate -- "
+            "%.6f at 50 Hz vs %.6f at 400 Hz (ratio %.1f). Process noise must integrate to "
+            "sigma^2 * T regardless of how finely that second is sampled.\n",
+            slow, fast, ratio);
+        ++gFailures;
+    }
+}
+
+void testProcessNoiseMatchesTheContinuousTimeIntegral() {
+    // Absolute check, not just self-consistency: white acceleration noise of
+    // sigma integrated over T gives velocity variance sigma^2 * T exactly.
+    // A rate-independent but wrongly-scaled Q would pass the test above.
+    const double sigma = 1.5, seconds = 2.0;
+    double variance = velocityVarianceAfterDeadReckoning(seconds, 200.0, sigma);
+    expectNear(variance, sigma * sigma * seconds, 0.02 * sigma * sigma * seconds,
+               "velocity variance after dead reckoning equals sigma^2 * T");
+}
+
+void testProcessNoiseGrowsPositionUncertaintyFasterThanLinearly() {
+    // Position variance from acceleration noise goes as sigma^2 * T^3 / 3, so
+    // doubling the duration must raise it roughly eightfold. Getting the
+    // position block wrong is what lets the innovation gate reject good
+    // fixes, since the gate divides by exactly this.
+    androidfilter::KalmanFilter9D a, b;
+    androidfilter::Vector9 state{};
+    androidfilter::Matrix9 zero{};
+    androidfilter::Matrix3 identity{};
+    for (int i = 0; i < 3; ++i) identity[i][i] = 1.0;
+    a.reset(state, zero);
+    b.reset(state, zero);
+    for (int i = 0; i < 200; ++i) a.predict({0.0, 0.0, 9.80665}, identity, 0.005, 1.0, 0.0, 9.80665);
+    for (int i = 0; i < 400; ++i) b.predict({0.0, 0.0, 9.80665}, identity, 0.005, 1.0, 0.0, 9.80665);
+    double ratio = b.covariance()[0][0] / a.covariance()[0][0];
+    expectNear(ratio, 8.0, 0.5, "position variance grows as T^3");
+}
+
 // --- Innovation gate, divergence recovery -------------------------------
 //
 // These cover the failure a logged 307 s walk exposed: the filter rejected
@@ -1705,6 +1780,9 @@ void testStepDetectorTimestampsStepsWithinAStrideOfEachOther() {
 } // namespace
 
 int main() {
+    testProcessNoiseIsIndependentOfTheSampleRate();
+    testProcessNoiseMatchesTheContinuousTimeIntegral();
+    testProcessNoiseGrowsPositionUncertaintyFasterThanLinearly();
     testStationaryFilterStaysNearZero();
     testConstantVelocityIntegratesCorrectly();
     testConstantAccelerationMatchesKinematics();

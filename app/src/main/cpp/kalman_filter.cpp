@@ -90,15 +90,46 @@ Matrix9 fPfT(const Matrix9& f, const Matrix9& p) {
 // assumption for the injected process noise itself (the *state
 // transition* F already couples them; only the stochastic driving noise
 // is treated as independent here).
-Matrix9 processNoise(const ControlMatrix& b, double accelNoiseStdDev, double accelBiasRandomWalkStdDev, double dt) {
+Matrix9 processNoise(double accelNoiseStdDev, double accelBiasRandomWalkStdDev, double dt) {
+    // Exact discretization of continuous white acceleration noise over dt:
+    //
+    //   Q_pp = sigma^2 * dt^3 / 3
+    //   Q_pv = sigma^2 * dt^2 / 2
+    //   Q_vv = sigma^2 * dt
+    //
+    // NOT B * sigma^2 * B^T, which is what this used to compute and which is
+    // wrong by a factor of dt on every block. That form treats the noise as a
+    // single acceleration *impulse* held constant across the step, so its
+    // contribution accumulates as N * (sigma*dt)^2 = sigma^2 * dt * T instead
+    // of sigma^2 * T. At this engine's 400 Hz that understated the growth of
+    // velocity uncertainty four hundred fold, and -- worse -- made it depend
+    // on the sample rate, so the same filter was differently confident on
+    // different hardware.
+    //
+    // It is the root cause of a long run of "the filter is sure and wrong"
+    // symptoms: the innovation gate rejecting 58% of good GPS fixes as
+    // outliers, GPS velocity updates moving the estimate by 0.06 m/s when
+    // they disagreed by 0.64, and PDR corrections producing no measurable
+    // change at all. All three are the same thing -- a P so small that the
+    // Kalman gain on every correction was near zero. Measured on a logged
+    // walk, the filter carried 0.73 m/s against a GPS-reported 1.31 while
+    // claiming roughly +/-0.13 m/s of velocity uncertainty.
+    //
+    // The world-frame rotation drops out rather than being applied: the noise
+    // is isotropic across the three body axes, and R * (c * I) * R^T = c * I
+    // for any scalar c, since R is orthogonal.
     double accelVar = accelNoiseStdDev * accelNoiseStdDev;
+    double qpp = accelVar * dt * dt * dt / 3.0;
+    double qpv = accelVar * dt * dt / 2.0;
+    double qvv = accelVar * dt;
+
     Matrix9 q{};
-    for (int i = 0; i < 6; ++i)
-        for (int j = 0; j < 6; ++j) {
-            double sum = 0.0;
-            for (int k = 0; k < 3; ++k) sum += b[i][k] * accelVar * b[j][k];
-            q[i][j] = sum;
-        }
+    for (int i = 0; i < 3; ++i) {
+        q[i][i] = qpp;
+        q[i][i + 3] = qpv;
+        q[i + 3][i] = qpv;
+        q[i + 3][i + 3] = qvv;
+    }
     double biasVar = accelBiasRandomWalkStdDev * accelBiasRandomWalkStdDev * dt;
     q[6][6] = biasVar;
     q[7][7] = biasVar;
@@ -145,7 +176,7 @@ void KalmanFilter9D::predict(const Vector3& rawAccelBody, const Matrix3& bodyToW
     Vector9 controlled = applyB(b, rawAccelBody);
     for (int i = 0; i < 9; ++i) x_[i] = predicted[i] + controlled[i] + gravityTerm[i];
 
-    Matrix9 q = processNoise(b, accelNoiseStdDev, accelBiasRandomWalkStdDev, dtSeconds);
+    Matrix9 q = processNoise(accelNoiseStdDev, accelBiasRandomWalkStdDev, dtSeconds);
     Matrix9 propagated = fPfT(f, P_);
     for (int i = 0; i < 9; ++i)
         for (int j = 0; j < 9; ++j)

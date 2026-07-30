@@ -57,7 +57,31 @@ constexpr int32_t kFallbackSampleIntervalUs = 5000; // 200 Hz, if a sensor repor
 // It never reproduced this failure, in which Q sets the gate threshold and
 // so decides whether corrections are admitted at all.)
 constexpr double kMinAccelNoiseStdDev = 0.15; // m/s^2, floor: a still phone is not noiseless
-constexpr double kMaxAccelNoiseStdDev = 3.0;  // m/s^2, ceiling: keeps one violent transient from opening the filter wide
+constexpr double kMaxAccelNoiseStdDev = 1.0;  // m/s^2, ceiling -- see below
+
+// The ceiling came down from 3.0 when the process-noise discretization was
+// corrected (see processNoise in kalman_filter.cpp, which was understating Q
+// by a factor of dt -- four hundred fold at 400 Hz). The old value was
+// partly compensating for that, and left unchanged it would now make the
+// filter far too loose in the opposite direction.
+//
+// 1.0 m/s^2 is where the physics puts it. The dominant term is gravity
+// leaking through attitude error -- 2 degrees of tilt contributes
+// 9.81 * sin(2 deg) = 0.34 m/s^2 -- not sensor noise, which is an order of
+// magnitude smaller. Raw |accel| variance while walking reaches ~5 (m/s^2)^2,
+// but most of that is gait: the phone bobs several m/s^2 around a body
+// translating smoothly, and that motion is *oscillatory*, averaging to zero
+// over each stride rather than accumulating as a random walk in velocity.
+// Feeding its full amplitude in as white noise would overstate how fast
+// velocity uncertainty really grows.
+//
+// This should be re-derived from logged innovations now that the
+// discretization is right: the position innovation between 1 Hz GPS fixes
+// measures exactly how far one second of dead reckoning drifts, and
+// sigma_a = sigma_p * sqrt(3) / T^1.5 recovers the value from it. Until a
+// session is recorded with the corrected filter there is nothing honest to
+// fit against, since every logged innovation so far was produced by a
+// covariance that was wrong by two orders of magnitude.
 
 // Derives the process noise from the measured |accel| variance (see above).
 double accelNoiseStdDevFromVariance(double accelVariance) {
