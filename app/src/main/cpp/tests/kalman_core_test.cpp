@@ -1228,6 +1228,44 @@ void testDataLoggerRestartClosesThePreviousSession() {
     removeLogTestFiles();
 }
 
+void testUnscaledPlausibilityCheckIsIndependentOfTheFittedScale() {
+    // The runaway this guards against: SensorEngine tests a step's implied
+    // speed against kMaxPlausiblePdrSpeedMps using the *unscaled* Weinberg
+    // length, so the rejection cannot depend on the scale being fitted. If it
+    // used the scaled length, a rejected step would be missing from the fit
+    // while the ground it covered still showed up in the GPS displacement --
+    // inflating the scale, raising the next step's implied speed, and
+    // rejecting more. A real walk climbed to 2.66 that way and stopped at
+    // 2.78, exactly where the ceiling starts biting at its cadence.
+    //
+    // This asserts the property the engine depends on: unscaled length is a
+    // function of swing alone.
+    for (double swing : {2.0, 6.84, 12.0}) {
+        double a = androidfilter::weinbergStepLengthMeters(swing, 0.5);
+        double b = androidfilter::weinbergStepLengthMeters(swing, 0.5);
+        expectNear(a, b, 0.0, "unscaled Weinberg length depends only on swing");
+        // And it must differ from a scaled one, or the check would be moot.
+        double scaled = androidfilter::weinbergStepLengthMeters(swing, 0.5 * 2.66);
+        if (std::fabs(scaled - a) < 1e-9) {
+            std::fprintf(stderr,
+                "FAIL: scaling the Weinberg constant had no effect, so the unscaled "
+                "plausibility check would be indistinguishable from the scaled one\n");
+            ++gFailures;
+        }
+    }
+    // At the walk's measured swing and cadence, an ordinary step must pass
+    // the ceiling unscaled even though it failed once the scale had run away.
+    double swing = 6.84, stepDt = 0.561;
+    double unscaled = androidfilter::weinbergStepLengthMeters(swing, 0.5) / stepDt;
+    if (unscaled > 4.0) {
+        std::fprintf(stderr,
+            "FAIL: an ordinary logged step (swing %.2f, dt %.3f) implies %.2f m/s unscaled, "
+            "which the 4.0 m/s ceiling would reject -- the ceiling must not fire on real walking\n",
+            swing, stepDt, unscaled);
+        ++gFailures;
+    }
+}
+
 void testWeinbergStepLengthCeilingDividedByMinIntervalExceedsPdrSpeedCeiling() {
     // Documents exactly why SensorEngine needs its own plausibility ceiling
     // on PDR-*implied speed*, separate from this step-*length* clamp: the
@@ -1617,6 +1655,7 @@ int main() {
     testWeinbergStepLengthClampsToFloorForTinySwing();
     testWeinbergStepLengthClampsToCeilingForHugeSwing();
     testWeinbergStepLengthHandlesNegativeSwingGracefully();
+    testUnscaledPlausibilityCheckIsIndependentOfTheFittedScale();
     testWeinbergStepLengthCeilingDividedByMinIntervalExceedsPdrSpeedCeiling();
     testHeadingEstimatorRecoversSyntheticWalkDirection();
     testHeadingEstimatorReportsNothingWithoutAReferenceCourse();

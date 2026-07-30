@@ -891,6 +891,26 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
             double stepLength =
                 weinbergStepLengthMeters(swing, kWeinbergStepLengthConstant * strideCalibrator_.scale());
             double impliedSpeed = stepLength / stepDt;
+            // The plausibility check below deliberately uses the *unscaled*
+            // step length, not the one above.
+            //
+            // Testing the scaled length makes the rejection depend on the
+            // very quantity being fitted, which closes a positive feedback
+            // loop: a rejected step never reaches addStepSwing, so its swing
+            // is missing from the fit while the ground it covered still
+            // appears in the GPS displacement. That inflates the fitted
+            // scale, which raises every subsequent step's implied speed,
+            // which rejects more of them. A real walk shows exactly that
+            // runaway -- the scale climbed to 2.66 and stopped at 2.78,
+            // precisely where the 4 m/s ceiling begins rejecting steps at
+            // that walk's cadence and swing. A direct least-squares fit on
+            // the same logged data gives 0.98.
+            //
+            // Unscaled, the check still does its real job -- catching a
+            // swing too large to be a footfall -- and cannot be dragged
+            // around by the calibration it is supposed to protect.
+            double unscaledImpliedSpeed =
+                weinbergStepLengthMeters(swing, kWeinbergStepLengthConstant) / stepDt;
 
             // Evaluated on every step, not only on the steps that end up
             // driving a velocity correction. The estimator is fed samples
@@ -920,14 +940,14 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                 // the "stopped but still shows movement" failure. Drop it
                 // entirely, including from stride calibration, where it would
                 // contribute steps against no distance.
-            } else if (impliedSpeed > kMaxPlausiblePdrSpeedMps) {
+            } else if (unscaledImpliedSpeed > kMaxPlausiblePdrSpeedMps) {
                 // Treat the whole step as a misfire: skip both the velocity
                 // correction and the stride calibration accumulation below,
                 // since folding a bad swing into the calibrator would corrupt
                 // the fitted stride too.
-                LOGW("PDR step implies %.2f m/s (swing=%.2fm/s^2, stepDt=%.2fs), exceeding the %.1f "
+                LOGW("PDR step implies %.2f m/s unscaled (swing=%.2fm/s^2, stepDt=%.2fs), exceeding the %.1f "
                      "m/s plausibility ceiling; treating as a misfire and skipping",
-                     impliedSpeed, swing, stepDt, kMaxPlausiblePdrSpeedMps);
+                     unscaledImpliedSpeed, swing, stepDt, kMaxPlausiblePdrSpeedMps);
             } else if (lastGoodGpsFixNs_ != 0 &&
                        static_cast<double>(monotonicNowNs() - lastGoodGpsFixNs_) / 1e9 <
                            kPdrSuppressionAfterGpsSeconds &&

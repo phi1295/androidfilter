@@ -265,6 +265,32 @@ trace, 61% of two-second windows clear the 2.0 anisotropy bar (median ratio
 2.37), so a dominant axis of horizontal acceleration is usually there to be
 found.
 
+### The stride calibration had a runaway
+
+A step whose implied speed exceeds `kMaxPlausiblePdrSpeedMps` is discarded as
+a misfire, and the check used to be applied to the *scaled* step length --
+the one built from the calibration being fitted. That closes a positive
+feedback loop. A rejected step never reaches `addStepSwing`, so its swing is
+missing from the fit, while the ground it covered still appears in the GPS
+displacement the fit is matched against. The scale inflates, which raises
+every subsequent step's implied speed, which rejects more steps.
+
+A logged walk shows it exactly. The fitted scale reached **2.66** and stopped
+there -- and 2.78 is precisely the scale at which the 4 m/s ceiling begins
+rejecting steps at that walk's measured cadence (0.561 s) and swing
+(6.84 m/s^2). It ran away until it hit a wall. A direct least-squares fit on
+the same logged data, computing swings offline from the accelerometer and
+rotation-vector streams, gives **0.98** -- the population default, essentially
+correct.
+
+The cost showed up immediately in the GPS-free stretch: 200 steps at the
+runaway scale implied 261 m of walking and produced a 335 m reported path,
+against roughly 160 m actually covered.
+
+The check now uses the unscaled Weinberg length, so it still catches a swing
+too large to be a footfall but cannot be dragged around by the calibration it
+exists to protect.
+
 ### What a GPS-free stretch actually costs, measured
 
 The last 75 s of a logged walk had no GPS. In it: 92 steps, so roughly 69 m
