@@ -243,6 +243,39 @@ not -- the step-discard-while-quiescent guard was in place and simply was not
 armed at the moment it was needed. Real walking clears the threshold
 continuously, so requiring it to persist costs nothing there.
 
+### A stride fit belongs to one carry position
+
+The answer to "does the phone have to stay in the same place" is: for step
+detection no, for stride calibration it used to be yes, and now no.
+
+The Weinberg model reads step length from the vertical acceleration swing,
+and how much of each footfall reaches the device varies several-fold between
+a hand held steady, a swinging arm, a trouser pocket and a bag. Moving the
+phone mid-walk therefore invalidates the fitted scale outright, and silently
+-- nothing else about the signal changes. The per-step swing factor is
+itself the fingerprint of the carry, so `StrideCalibrator` averages it over
+`kSwingRegimeSteps` and discards the fit when it shifts. It is discarded
+rather than adjusted: there is no way to map a scale from one carry onto
+another, and continuing to apply a stale one is the whole failure. PDR then
+stands down to GPS until a fresh fit is earned.
+
+Because the swing factor is a fourth root it compresses hard -- a 2.4x
+change in raw swing shows up as only 1.25x here. Measured, the detector
+fires at about 1.4x on the swing factor (roughly 3.8x in raw swing, which is
+the held-in-front to in-hand transition) while tolerating +/-50% step-to-step
+variation within one carry. Small carry differences that barely move the fit
+are correctly ignored.
+
+The related failure, from the same logged walk: the least-squares fit can
+want a scale the clamp will not give. It pinned at 2.0 after 45 s, and
+because that still counted as "calibrated", PDR was licensed to argue with
+GPS and drove the filter to 14 m/s against a true 1.3 for the next 27 s. A
+pinned fit is the model failing for this carry, not a calibration, so it now
+reports as uncalibrated -- the clamped scale is still applied, since a fit
+asking for more than 2.0 is better served by 2.0 than by 1.0, but PDR yields
+to GPS instead of claiming confidence the fit cannot support. The UI says so
+distinctly, because unlike "still learning", more walking will not fix it.
+
 ### Carry position is a first-class parameter
 
 Testing is done with the phone held out in front and watched while walking,

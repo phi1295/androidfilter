@@ -646,6 +646,11 @@ bool SensorEngine::haveStepLengthCalibration() const {
     return strideCalibrator_.calibrated();
 }
 
+bool SensorEngine::stepLengthScalePinned() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return strideCalibrator_.scalePinnedAtLimit();
+}
+
 Vector3 SensorEngine::pdrVelocityStdDev(double speedMps) const {
     double relative = strideCalibrator_.calibrated() ? kPdrSpeedRelativeStdDev
                                                 : kPdrSpeedRelativeStdDevUncalibrated;

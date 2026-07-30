@@ -823,6 +823,125 @@ void walkRoute(androidfilter::StrideCalibrator& calibrator, double trueScale,
     }
 }
 
+// Walks a route while the *carry position* differs from the one the stride
+// was fitted in: the walker's real stride is unchanged, but each step
+// transmits `swingMultiplier` times as much swing to the device. That is
+// exactly what moving a phone from a hand to a pocket does, and it is
+// invisible in every other signal.
+void walkRouteWithCarry(androidfilter::StrideCalibrator& calibrator, double trueScale,
+                        double legLengthMeters, int legs, double swingMultiplier,
+                        double swingNoiseFraction = 0.0) {
+    const double kFixIntervalMeters = 1.4;
+    const double stepLength = androidfilter::StrideCalibrator::kStepLengthConstant * trueScale;
+    double east = 0.0, north = 0.0, headingRad = 0.0;
+    int k = 0;
+    for (int leg = 0; leg < legs; ++leg) {
+        for (double walked = 0.0; walked < legLengthMeters; walked += kFixIntervalMeters) {
+            east += kFixIntervalMeters * std::sin(headingRad);
+            north += kFixIntervalMeters * std::cos(headingRad);
+            double jitter = 1.0;
+            if (swingNoiseFraction > 0.0) {
+                double u = std::sin(++k * 12.9898) * 43758.5453;
+                jitter = 1.0 + ((u - std::floor(u)) * 2.0 - 1.0) * swingNoiseFraction;
+            }
+            calibrator.addStepSwing(kFixIntervalMeters / stepLength * swingMultiplier * jitter);
+            calibrator.onFix(east, north, /*horizontalAccuracyMeters=*/5.0,
+                             /*haveBearing=*/true, headingRad);
+        }
+        headingRad = androidfilter::wrapAngleToPi(headingRad + M_PI / 2.0);
+    }
+}
+
+void testStrideCalibratorPinnedFitDoesNotCountAsCalibrated() {
+    // The failure from a real logged walk. A phone held steady and watched
+    // transmits so little of each footfall that the least-squares fit asks
+    // for a scale past the clamp. Before this, the clamped 2.0 still counted
+    // as calibrated, so PDR was licensed to argue with GPS -- and drove the
+    // filter to 14 m/s against a true 1.3 for the next 27 s.
+    androidfilter::StrideCalibrator calibrator;
+    walkRoute(calibrator, /*trueScale=*/2.5, /*legLengthMeters=*/50.0, /*legs=*/8);
+    expectNear(calibrator.scale(), androidfilter::StrideCalibrator::kMaxScale, 1e-9,
+               "a fit past the ceiling is clamped to it");
+    if (!calibrator.scalePinnedAtLimit()) {
+        std::fprintf(stderr, "FAIL: a fit clamped to the ceiling did not report as pinned\n");
+        ++gFailures;
+    }
+    if (calibrator.calibrated()) {
+        std::fprintf(stderr,
+            "FAIL: a clamped fit reported as calibrated -- PDR would then be trusted to "
+            "override GPS on a stride the model could not actually fit\n");
+        ++gFailures;
+    }
+}
+
+void testStrideCalibratorStillAppliesAPinnedScale() {
+    // Not calibrated is not the same as not useful. A fit asking for more
+    // than the ceiling is better served by the ceiling than by 1.0; what it
+    // loses is the right to claim confidence, not the estimate itself.
+    androidfilter::StrideCalibrator calibrator;
+    walkRoute(calibrator, /*trueScale=*/2.5, /*legLengthMeters=*/50.0, /*legs=*/8);
+    if (calibrator.scale() <= 1.0) {
+        std::fprintf(stderr, "FAIL: a pinned fit fell back to the unfitted scale\n");
+        ++gFailures;
+    }
+}
+
+void testStrideCalibratorDetectsAChangeOfCarryPosition() {
+    // Fit in one carry, then move the phone. The fitted scale is now wrong
+    // and there is no way to map it onto the new carry, so it must be
+    // discarded -- silently keeping it is the failure this exists to prevent.
+    androidfilter::StrideCalibrator calibrator;
+    walkRouteWithCarry(calibrator, 1.0, 50.0, 8, /*swingMultiplier=*/1.0);
+    if (!calibrator.calibrated()) {
+        std::fprintf(stderr, "FAIL: setup did not reach calibration before the carry change\n");
+        ++gFailures;
+        return;
+    }
+    // Phone moves to a carry transmitting 60% of the swing -- a 1.67x shift,
+    // past kCarryChangeSwingRatio once averaged.
+    walkRouteWithCarry(calibrator, 1.0, 50.0, 2, /*swingMultiplier=*/0.6);
+    if (calibrator.calibrated()) {
+        std::fprintf(stderr,
+            "FAIL: stride still reported as calibrated after the carry changed\n");
+        ++gFailures;
+    }
+}
+
+void testStrideCalibratorToleratesOrdinaryStepToStepVariation() {
+    // The other half: a carry-change detector that fires on ordinary walking
+    // would keep PDR permanently uncalibrated, which is worse than the
+    // problem. Real steps vary; the same carry must survive that.
+    androidfilter::StrideCalibrator calibrator;
+    walkRouteWithCarry(calibrator, 1.0, 50.0, 8, 1.0, /*swingNoiseFraction=*/0.25);
+    if (!calibrator.calibrated()) {
+        std::fprintf(stderr, "FAIL: setup did not calibrate under ordinary swing variation\n");
+        ++gFailures;
+        return;
+    }
+    walkRouteWithCarry(calibrator, 1.0, 50.0, 6, 1.0, /*swingNoiseFraction=*/0.25);
+    if (!calibrator.calibrated()) {
+        std::fprintf(stderr,
+            "FAIL: 25%% step-to-step swing variation was mistaken for a change of carry\n");
+        ++gFailures;
+    }
+}
+
+void testStrideCalibratorRefitsInTheNewCarryPosition() {
+    // Discarding the fit is only half the job -- it has to earn a new one.
+    androidfilter::StrideCalibrator calibrator;
+    walkRouteWithCarry(calibrator, 1.0, 50.0, 8, 1.0);
+    walkRouteWithCarry(calibrator, 1.0, 50.0, 2, 0.6);   // carry change, fit discarded
+    walkRouteWithCarry(calibrator, 1.0, 50.0, 8, 0.6);   // keep walking in the new carry
+    if (!calibrator.calibrated()) {
+        std::fprintf(stderr, "FAIL: never recalibrated after the carry change\n");
+        ++gFailures;
+        return;
+    }
+    // Same walker, 0.6x the swing per step, so the scale must rise to
+    // compensate: 1.0 / 0.6 = 1.67.
+    expectNear(calibrator.scale(), 1.0 / 0.6, 0.20, "stride refitted in the new carry position");
+}
+
 void testStrideCalibratorRecoversScaleOnARouteWithCorners() {
     // The point of turn-bounded segmentation: no straight-line walking is
     // required, so a route of 50 m legs joined by right angles must still
@@ -1503,6 +1622,11 @@ int main() {
     testHeadingEstimatorNeedsAFullEnoughWindow();
     testHeadingEstimatorResetClearsResolution();
     testStrideCalibratorRecoversScaleOnARouteWithCorners();
+    testStrideCalibratorPinnedFitDoesNotCountAsCalibrated();
+    testStrideCalibratorStillAppliesAPinnedScale();
+    testStrideCalibratorDetectsAChangeOfCarryPosition();
+    testStrideCalibratorToleratesOrdinaryStepToStepVariation();
+    testStrideCalibratorRefitsInTheNewCarryPosition();
     testStrideCalibratorRecoversScaleOnShortLegs();
     testStrideCalibratorToleratesNoisyEndpoints();
     testStrideCalibratorStartsUncalibratedAtUnityScale();

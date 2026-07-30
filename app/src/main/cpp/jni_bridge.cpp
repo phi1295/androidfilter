@@ -122,16 +122,17 @@ Java_com_androidfilter_app_NativeEngine_nativeSeedStepLengthCalibration(
 extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_com_androidfilter_app_NativeEngine_nativeGetStepLengthCalibration(
     JNIEnv* env, jobject /*thiz*/) {
-    double values[2] = {1.0, 0.0};
+    double values[3] = {1.0, 0.0, 0.0};
     {
         std::lock_guard<std::mutex> lock(gEngineMutex);
         if (gEngine) {
             values[0] = gEngine->stepLengthScale();
             values[1] = gEngine->haveStepLengthCalibration() ? 1.0 : 0.0;
+            values[2] = gEngine->stepLengthScalePinned() ? 1.0 : 0.0;
         }
     }
-    jdoubleArray result = env->NewDoubleArray(2);
-    env->SetDoubleArrayRegion(result, 0, 2, values);
+    jdoubleArray result = env->NewDoubleArray(3);
+    env->SetDoubleArrayRegion(result, 0, 3, values);
     return result;
 }
 

@@ -72,13 +72,14 @@ struct EngineDiagnostics {
     double secondsSinceZupt = -1.0;
     // Seconds since a step was detected, or -1 if none.
     double secondsSinceStep = -1.0;
-    // Steps detected this session by the accelerometer step detector -- the
-    // one that actually drives PDR.
+    // Steps detected this session by our accelerometer step detector.
     int stepCount = 0;
     // Whether the platform's TYPE_STEP_DETECTOR exists on this device, and
-    // how many events it produced. Reported alongside stepCount so a session
+    // how many events it produced. Both detectors always run; whichever is
+    // producing steps drives PDR, with the platform preferred while both are
+    // (see kPlatformStepTrustSeconds). Reported side by side so a session
     // shows at a glance whether the platform sensor is absent, silent, or
-    // working; it is not used for anything else. See step_detector.h.
+    // working -- a distinction that cost several field sessions to make.
     bool platformStepSensorPresent = false;
     int platformStepCount = 0;
     // Speed the most recent GPS fix reported, or -1 if none/absent.
@@ -182,6 +183,10 @@ public:
     void seedStepLengthCalibration(double scale, bool calibrated);
     double stepLengthScale() const;
     bool haveStepLengthCalibration() const;
+    // Whether the stride fit is clamped at a limit -- the Weinberg model
+    // failing for the current carry rather than a calibration. See
+    // StrideCalibrator::scalePinnedAtLimit().
+    bool stepLengthScalePinned() const;
 
     // Starts recording the selected streams (a bitmask of LogStream values)
     // as CSV files in `sessionDirectory`, which is created if needed.

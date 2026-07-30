@@ -65,9 +65,10 @@ object NativeEngine {
      *
      * The last three exist because a zero step count is ambiguous on its
      * own: the platform's TYPE_STEP_DETECTOR can be absent, or present and
-     * silent, and those look identical from outside. `stepCount` is the
-     * accelerometer detector that actually drives PDR; the two `platform`
-     * entries are recorded for comparison only.
+     * silent, and those look identical from outside. `stepCount` is our
+     * accelerometer detector's count and the `platform` entries are the
+     * platform sensor's; both always run, and whichever is producing steps
+     * drives PDR, with the platform preferred while both are.
      *
      * Deliberately outside [PositionUpdate] and the AIDL surface: this exists
      * to explain *this* app's behaviour, not to be consumed by other apps.
@@ -90,7 +91,16 @@ object NativeEngine {
      */
     external fun nativeSeedStepLengthCalibration(scale: Double, calibrated: Boolean)
 
-    /** Returns [stepLengthScale, calibrated(0/1)] for persisting. */
+    /**
+     * Returns [stepLengthScale, calibrated(0/1), pinnedAtLimit(0/1)] -- the
+     * first two for persisting across sessions.
+     *
+     * "Pinned" means the least-squares fit wants a scale outside the clamp:
+     * the step-length model failing for the current carry position rather
+     * than a calibration. Such a fit reports as *not* calibrated, so PDR
+     * yields to GPS, and it is worth distinguishing from "still learning"
+     * because more walking will not fix it.
+     */
     external fun nativeGetStepLengthCalibration(): DoubleArray
 
     /**

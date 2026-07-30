@@ -376,11 +376,16 @@ class MainActivity : AppCompatActivity() {
      */
     private fun strideCalibrationLine(): String {
         val calibration = NativeEngine.nativeGetStepLengthCalibration()
-        if (calibration.size < 2) return ""
-        return if (calibration[1] != 0.0) {
-            getString(R.string.stride_calibrated_format, calibration[0])
-        } else {
-            getString(R.string.stride_uncalibrated)
+        if (calibration.size < 3) return ""
+        return when {
+            calibration[1] != 0.0 -> getString(R.string.stride_calibrated_format, calibration[0])
+            // Distinct from "still learning": more walking will not fix this
+            // one. The fit wants a scale past the clamp, which means the
+            // step-length model does not describe how the phone is being
+            // carried -- worth saying, because the remedy is to carry it
+            // differently, not to walk further.
+            calibration[2] != 0.0 -> getString(R.string.stride_pinned_format, calibration[0])
+            else -> getString(R.string.stride_uncalibrated)
         }
     }
 

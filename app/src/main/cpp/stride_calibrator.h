@@ -53,6 +53,27 @@ public:
     // the speed it derives from it.
     bool calibrated() const { return calibrated_; }
 
+    // Whether the least-squares fit wants a scale outside [kMinScale,
+    // kMaxScale] and is being clamped to the limit.
+    //
+    // A pinned fit is not a calibration, it is the model failing. The
+    // Weinberg constant assumes a carry that transmits a typical share of
+    // each footfall; a phone held steady and watched transmits far less, and
+    // the fit then asks for a scale the clamp will not give. A real logged
+    // walk pinned at 2.0 after 45 s, and because that still counted as
+    // "calibrated", PDR was trusted to argue with GPS and drove the filter to
+    // 14 m/s against a true 1.3 for the next 27 s. Pinned therefore means not
+    // calibrated: the clamped scale is still applied (a fit asking for more
+    // than 2.0 is better served by 2.0 than by 1.0), but PDR yields to GPS
+    // rather than claiming confidence the fit does not support.
+    bool scalePinnedAtLimit() const { return pinned_; }
+
+    // Mean per-step swing factor over the steps that produced the current
+    // fit, and over recent steps. Their ratio is what detects a change of
+    // carry position -- see kCarryChangeSwingRatio.
+    double calibrationSwingMean() const { return calibrationSwingMean_; }
+    double recentSwingMean() const { return recentSwingMean_; }
+
     // Straight-segment distance accepted as evidence so far, in metres.
     double totalDistanceMeters() const { return totalDistanceMeters_; }
 
@@ -74,6 +95,29 @@ public:
     static constexpr double kMaxHorizontalAccuracyMeters = 15.0;
     static constexpr double kMinScale = 0.5;
     static constexpr double kMaxScale = 2.0;
+
+    // A fitted stride is only valid for the carry position it was fitted in.
+    // The Weinberg model reads step length from the vertical acceleration
+    // swing, and how much of each footfall reaches the device varies
+    // several-fold between a hand held steady, a swinging arm, a trouser
+    // pocket and a bag. Moving the phone mid-walk therefore invalidates the
+    // fit outright -- and silently, since nothing else about the signal
+    // changes.
+    //
+    // The per-step swing factor is itself the fingerprint of the carry, so a
+    // sustained shift in it is the detection. Because the factor is a fourth
+    // root, it compresses hard: a 2.4x change in raw swing shows up as only
+    // 1.25x here, which is why the threshold is set where it is. That is far
+    // above ordinary step-to-step variation once averaged over
+    // kSwingRegimeSteps, and comfortably below the gap between real carry
+    // positions.
+    //
+    // On detection the fit is discarded rather than adjusted: there is no
+    // way to map a scale from one carry onto another, and continuing to
+    // apply a stale one is the failure this exists to prevent. PDR then
+    // stands down to GPS until a fresh fit is earned.
+    static constexpr double kCarryChangeSwingRatio = 1.25;
+    static constexpr int kSwingRegimeSteps = 30; // averaging window, ~15 s of walking
     // Must match kWeinbergStepLengthConstant in sensor_engine.cpp: the swing
     // factors fed in here are unscaled, so this converts them to metres.
     static constexpr double kStepLengthConstant = 0.5;
@@ -96,6 +140,12 @@ private:
 
     double scale_ = 1.0;
     bool calibrated_ = false;
+    bool pinned_ = false;
+
+    // Carry-position tracking (see kCarryChangeSwingRatio).
+    double recentSwingMean_ = 0.0;
+    int recentSwingSteps_ = 0;
+    double calibrationSwingMean_ = 0.0;
 };
 
 } // namespace androidfilter

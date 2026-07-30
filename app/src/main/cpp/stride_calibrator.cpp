@@ -8,7 +8,47 @@
 namespace androidfilter {
 
 void StrideCalibrator::addStepSwing(double swingFactor) {
-    if (swingFactor > 0.0) segmentRawSwing_ += swingFactor;
+    if (swingFactor <= 0.0) return;
+    segmentRawSwing_ += swingFactor;
+
+    // Running mean of the per-step swing, the fingerprint of how the phone is
+    // currently being carried. Averaged over steps rather than seconds so the
+    // window means the same thing at any cadence.
+    if (recentSwingSteps_ == 0) {
+        recentSwingMean_ = swingFactor;
+    } else {
+        recentSwingMean_ += (swingFactor - recentSwingMean_) / kSwingRegimeSteps;
+    }
+    if (recentSwingSteps_ < kSwingRegimeSteps) ++recentSwingSteps_;
+
+    // Only meaningful once there is a fit to invalidate and enough steps for
+    // the mean to be worth comparing.
+    if (!calibrated_) return;
+    if (recentSwingSteps_ < kSwingRegimeSteps) return;
+
+    // A scale restored from a previous session arrives with no record of the
+    // carry it was fitted in. Seeding it is already a bet that the carry is
+    // unchanged, so adopt this session's opening regime as its reference --
+    // otherwise calibrationSwingMean_ stays zero and carry-change detection
+    // is silently disabled for exactly the sessions that start out trusting
+    // a stale fit.
+    if (calibrationSwingMean_ <= 0.0) {
+        calibrationSwingMean_ = recentSwingMean_;
+        return;
+    }
+
+    double ratio = recentSwingMean_ / calibrationSwingMean_;
+    if (ratio < 1.0) ratio = 1.0 / ratio;
+    if (ratio < kCarryChangeSwingRatio) return;
+
+    // The carry changed. Discard the fit and the evidence behind it, but keep
+    // the new regime's running mean -- it is already measuring the carry that
+    // the next fit will be made in, and throwing it away would just delay
+    // detecting a second change.
+    double newRegimeMean = recentSwingMean_;
+    reset();
+    recentSwingMean_ = newRegimeMean;
+    recentSwingSteps_ = kSwingRegimeSteps;
 }
 
 void StrideCalibrator::startSegment(double east, double north, bool haveBearing) {
@@ -59,8 +99,15 @@ bool StrideCalibrator::onFix(double east, double north, double horizontalAccurac
         totalDistanceMeters_ += segmentDistance;
 
         if (totalDistanceMeters_ >= kMinDistanceToApplyMeters && sumPdrSquared_ > 1e-9) {
-            scale_ = std::clamp(sumPdrTimesGps_ / sumPdrSquared_, kMinScale, kMaxScale);
-            if (totalDistanceMeters_ >= kMinDistanceForConfidenceMeters) calibrated_ = true;
+            double fitted = sumPdrTimesGps_ / sumPdrSquared_;
+            scale_ = std::clamp(fitted, kMinScale, kMaxScale);
+            // A fit the clamp had to rescue is the model failing for this
+            // carry, not a calibration -- see scalePinnedAtLimit().
+            pinned_ = fitted <= kMinScale || fitted >= kMaxScale;
+            calibrated_ = !pinned_ && totalDistanceMeters_ >= kMinDistanceForConfidenceMeters;
+            // Snapshot the carry this fit belongs to, so a later change of
+            // carry can be recognised as one.
+            if (calibrated_) calibrationSwingMean_ = recentSwingMean_;
         }
     }
 
@@ -75,6 +122,15 @@ bool StrideCalibrator::onFix(double east, double north, double horizontalAccurac
 void StrideCalibrator::seed(double scale, bool calibrated) {
     scale_ = std::clamp(scale, kMinScale, kMaxScale);
     calibrated_ = calibrated;
+    pinned_ = false;
+    // A restored scale carries no record of the carry it was fitted in, so
+    // there is nothing to compare against yet. The first steps of this
+    // session establish the regime, and calibrationSwingMean_ is adopted from
+    // them below rather than left at zero, which would disable carry-change
+    // detection for the whole session.
+    calibrationSwingMean_ = 0.0;
+    recentSwingMean_ = 0.0;
+    recentSwingSteps_ = 0;
     if (calibrated) {
         // Weight the restored value as though it had been fitted over the
         // confidence threshold's worth of walking, so new segments refine it
