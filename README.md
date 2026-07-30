@@ -110,23 +110,35 @@ frame, meters and m/s:
   reason a step detected *while* the device reads as stationary is now
   discarded outright rather than driving PDR, since it can only be a false
   positive.
-- **PDR requires the `ACTIVITY_RECOGNITION` permission.** Android 10+ gates
-  `TYPE_STEP_DETECTOR` behind it, and when it is missing the sensor still
-  enumerates, `getDefaultSensor` still returns it, and enabling it still
-  succeeds -- it simply delivers zero events, silently. That takes PDR and
-  stride calibration entirely offline while every other signal reports the
-  sensor as healthy. A real 6.5-minute walk logged with the permission absent
-  produced 0 step events, a stride scale frozen at the uncalibrated 1.0, and
-  horizontal speed reaching 34 m/s against a true 1.0-1.6 m/s, because
-  nothing was left to bound velocity while walking. `SensorEngine` now warns
-  to logcat if the step detector has been enabled but silent through a
-  sustained period of detected motion (see
-  `kStepDetectorSilenceWarningSeconds`), since no amount of PDR tuning means
-  anything while PDR is not running at all.
+- **Steps are detected from the accelerometer, not from
+  `TYPE_STEP_DETECTOR`.** The platform sensor proved unusable in the field.
+  It is gated behind `ACTIVITY_RECOGNITION` on Android 10+, and it is
+  typically implemented in vendor sensor-hub firmware, so it can also be
+  absent or inert for reasons an app cannot see. Both failures are *silent*
+  in exactly the same way: the sensor enumerates, `getDefaultSensor` returns
+  it, enabling it succeeds, and no events ever arrive. Three logged walks on
+  a stock Pixel -- including two with the permission granted -- produced 0
+  step events across roughly 19 minutes of confirmed walking, a stride scale
+  frozen at the uncalibrated 1.0, and horizontal speed reaching 34 m/s
+  against a true 1.0-1.6 m/s, because nothing was left to bound velocity
+  while walking. That invalidated every round of PDR tuning done before it,
+  since PDR had never actually run.
+
+  `StepDetector` (`step_detector.h`) replaces it: a hysteresis peak detector
+  on |accel|, which this engine already consumes at full rate. It needs no
+  permission, works on any device, and is magnitude-based rather than
+  vertical-axis based on purpose -- reading the world-frame vertical
+  component would make step detection depend on the attitude estimate, so a
+  heading or tilt error would corrupt the one signal PDR needs to stay
+  independent of it. The platform sensor is still enabled and still logged,
+  but only for comparison: both sources appear in `step_detector.csv` tagged
+  by `source`, and the diagnostics line reports `steps N (plat M)`, or
+  `plat absent` where the device has no such sensor. Feeding both into PDR
+  would double-count every footfall, so only ours drives it.
 - **Step-based pedestrian dead reckoning (PDR)**: ZUPT covers being
   stopped; this covers the opposite case, actually walking/running without
   GPS, where unaided double-integration has *unbounded* speed/position
-  error. Each `TYPE_STEP_DETECTOR` event triggers a Weinberg (2002)
+  error. Each detected step triggers a Weinberg (2002)
   step-length estimate -- `stepLength = K * (aMax - aMin)^(1/4)`, from the
   min/max vertical world-frame acceleration seen since the previous step
   (`pdr_utils.cpp`, unit-tested standalone) -- divided by the step interval
@@ -636,7 +648,7 @@ and a fixed schema, inside a per-session timestamped directory:
 | Magnetometer | `magnetometer.csv` | Uncalibrated, so hard-iron offsets can be re-derived offline |
 | Rotation vector | `rotation_vector.csv` | Platform fusion quaternion (x, y, z, w) |
 | Pressure | `pressure.csv` | hPa |
-| Step detector | `step_detector.csv` | Timestamps only |
+| Step events | `step_detector.csv` | Timestamp plus `source`: `accel` (drives PDR) or `platform` (comparison only) |
 | GPS fixes | `gps_fix.csv` | Including whether the outlier gate accepted each fix |
 | Filter state | `filter_state.csv` | Position/velocity/bias, computed lat/lon, gait vs velocity heading, stride scale, stationary flag |
 

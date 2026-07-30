@@ -138,8 +138,13 @@ public:
     void logRotationVector(int64_t timestampNs, double x, double y, double z, double w);
     // Single-value sample (barometric pressure, hPa).
     void logScalar(LogStream stream, int64_t timestampNs, double value);
-    // Timestamp-only event (step detector fired).
-    void logEvent(LogStream stream, int64_t timestampNs);
+    // A detected footfall. `source` distinguishes the accelerometer detector
+    // that actually drives PDR ("accel") from the platform's
+    // TYPE_STEP_DETECTOR, which is recorded only for comparison
+    // ("platform") -- see step_detector.h for why the platform sensor is no
+    // longer trusted. Both land in one file so a session shows directly
+    // whether the platform sensor fired at all, and how its cadence compares.
+    void logStepEvent(int64_t timestampNs, const char* source);
     void logGpsFix(const GpsFixRecord& record);
     void logFilterState(const FilterStateRecord& record);
 

@@ -200,10 +200,13 @@ class MainActivity : AppCompatActivity() {
         ) {
             missing += Manifest.permission.POST_NOTIFICATIONS
         }
-        // Android 10+ gates TYPE_STEP_DETECTOR behind this. Without it the
-        // sensor reports as present and delivers nothing, which takes PDR and
-        // stride calibration silently offline -- the failure that made every
-        // amount of PDR tuning pointless, because PDR was never running.
+        // Android 10+ gates TYPE_STEP_DETECTOR behind this. PDR no longer
+        // depends on that sensor -- steps come from the accelerometer now
+        // (see step_detector.h) -- so denying this costs nothing functional.
+        // It is still requested because the platform sensor is kept enabled
+        // purely as a comparison against our own detector, and without the
+        // permission that comparison silently reads as zero, which is the
+        // exact ambiguity it exists to resolve.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) !=
             PackageManager.PERMISSION_GRANTED
@@ -341,7 +344,7 @@ class MainActivity : AppCompatActivity() {
      */
     private fun diagnosticsLine(): String {
         val d = NativeEngine.nativeGetDiagnostics()
-        if (d.size < 10) return ""
+        if (d.size < 13) return ""
         val stationary = if (d[2] != 0.0) "STILL" else "moving"
         val zupt = if (d[3] < 0) "never" else String.format("%.1fs", d[3])
         val step = if (d[4] < 0) "never" else String.format("%.1fs", d[4])
@@ -349,9 +352,16 @@ class MainActivity : AppCompatActivity() {
         val pdr = if (d[6] != 0.0) "suppressed" else "active"
         val gpsAcc = if (d[8] < 0) "n/a" else String.format("%.0fm", d[8])
         val goodFix = if (d[9] < 0) "never" else String.format("%.1fs", d[9])
-        return ("var %.3f/%.2f %s  zupt %s  step %s  gpsSpd %s  pdr %s  " +
-            "gpsAcc %s  goodFix %s  imu %.0fHz").format(
-            d[0], d[1], stationary, zupt, step, gpsSpeed, pdr, gpsAcc, goodFix,
+        // Shown as "steps N (plat M)" -- or "(plat absent)" when the device
+        // has no TYPE_STEP_DETECTOR at all. The comparison is here rather
+        // than buried in a log because a silent platform sensor cost several
+        // field sessions to distinguish from a missing one, and PDR being
+        // offline invalidates every conclusion a session would otherwise
+        // support. N is what drives PDR; M is recorded only for contrast.
+        val platform = if (d[11] == 0.0) "plat absent" else "plat %.0f".format(d[12])
+        return ("var %.3f/%.2f %s  zupt %s  step %s  steps %.0f (%s)  gpsSpd %s  " +
+            "pdr %s  gpsAcc %s  goodFix %s  imu %.0fHz").format(
+            d[0], d[1], stationary, zupt, step, d[10], platform, gpsSpeed, pdr, gpsAcc, goodFix,
             if (d[7] > 0) 1.0 / d[7] else 0.0,
         )
     }

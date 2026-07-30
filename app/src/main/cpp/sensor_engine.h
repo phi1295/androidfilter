@@ -11,6 +11,7 @@
 #include "geo_utils.h"
 #include "heading_estimator.h"
 #include "kalman_filter.h"
+#include "step_detector.h"
 #include "stride_calibrator.h"
 
 namespace androidfilter {
@@ -69,8 +70,17 @@ struct EngineDiagnostics {
 
     // Seconds since ZUPT last fired, or -1 if it never has this session.
     double secondsSinceZupt = -1.0;
-    // Seconds since a step detector event, or -1 if none.
+    // Seconds since a step was detected, or -1 if none.
     double secondsSinceStep = -1.0;
+    // Steps detected this session by the accelerometer step detector -- the
+    // one that actually drives PDR.
+    int stepCount = 0;
+    // Whether the platform's TYPE_STEP_DETECTOR exists on this device, and
+    // how many events it produced. Reported alongside stepCount so a session
+    // shows at a glance whether the platform sensor is absent, silent, or
+    // working; it is not used for anything else. See step_detector.h.
+    bool platformStepSensorPresent = false;
+    int platformStepCount = 0;
     // Speed the most recent GPS fix reported, or -1 if none/absent.
     double lastGpsSpeedMps = -1.0;
     // Whether PDR's velocity correction is currently standing down for GPS.
@@ -229,6 +239,12 @@ private:
     // fixes by onGpsFix, both under mutex_.
     StrideCalibrator strideCalibrator_;
 
+    // The source of footfalls for PDR and stride calibration. Runs off the
+    // accelerometer stream this engine already consumes, replacing the
+    // platform's TYPE_STEP_DETECTOR -- see step_detector.h. Lives under
+    // mutex_ because diagnostics() reads its count.
+    StepDetector stepDetector_;
+
     // Diagnostic mirrors of state that otherwise lives only as locals on the
     // sensor thread. Written there under mutex_ and read by diagnostics();
     // they exist so the stationary-detection path can be observed from
@@ -239,6 +255,13 @@ private:
     int64_t diagLastZuptNs_ = 0;
     int64_t diagLastStepNs_ = 0;
     int64_t diagNowNs_ = 0;
+    // Whether the platform exposes TYPE_STEP_DETECTOR at all, and how many
+    // events it has produced. Kept purely to answer "is the platform sensor
+    // absent, or present but silent?" -- two very different situations that
+    // are indistinguishable from a zero step count alone, and which cost
+    // several field sessions to tell apart. Nothing downstream reads these.
+    bool diagPlatformStepSensorPresent_ = false;
+    int diagPlatformStepCount_ = 0;
     double diagLastGpsSpeedMps_ = -1.0;
     double diagLastGpsAccuracyMeters_ = -1.0;
 

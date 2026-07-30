@@ -18,6 +18,7 @@
 #include "../kalman_filter.h"
 #include "../magnetometer_calibrator.h"
 #include "../pdr_utils.h"
+#include "../step_detector.h"
 #include "../stride_calibrator.h"
 
 namespace {
@@ -1016,7 +1017,7 @@ void testDataLoggerDropsRowsWhenInactive() {
     androidfilter::DataLogger logger;
     // Never started: every log call must be a no-op rather than a crash.
     logger.logVector3(androidfilter::kLogAccelerometer, 1, 1.0, 2.0, 3.0);
-    logger.logEvent(androidfilter::kLogStepDetector, 2);
+    logger.logStepEvent(2, "accel");
     logger.logScalar(androidfilter::kLogPressure, 3, 1013.25);
     if (logger.enabled(androidfilter::kLogAccelerometer)) {
         std::fprintf(stderr, "FAIL: inactive logger reports a stream enabled\n");
@@ -1130,6 +1131,212 @@ void testWeinbergStepLengthCeilingDividedByMinIntervalExceedsPdrSpeedCeiling() {
     }
 }
 
+// --- StepDetector -------------------------------------------------------
+//
+// These exist because the platform's TYPE_STEP_DETECTOR proved unusable in
+// the field (see step_detector.h), so this detector is now the sole source
+// of steps for PDR and stride calibration. Everything downstream -- step
+// length, implied speed, the GPS-anchored stride fit -- is built on its
+// output, so a miscount is not a small error: it scales the whole dead
+// reckoning solution.
+
+// Deterministic pseudo-random noise, so a failure is reproducible rather
+// than a coin flip that happened to land badly on one run.
+struct NoiseSource {
+    uint32_t state = 12345u;
+    // Uniform in [-amplitude, +amplitude].
+    double next(double amplitude) {
+        state = state * 1664525u + 1013904223u;
+        double unit = static_cast<double>(state >> 8) / static_cast<double>(1u << 24); // [0,1)
+        return (unit * 2.0 - 1.0) * amplitude;
+    }
+};
+
+// Feeds a synthetic |accel| trace: gravity, plus a sinusoidal gait at
+// `cadenceHz`, plus noise. Returns the number of steps detected.
+//
+// A sinusoid is a fair stand-in here even though a real footfall is spikier:
+// the detector only tests threshold crossings of the deviation from
+// baseline, and a sinusoid is the *harder* case -- it spends less time past
+// the threshold than a sharp impact peak of the same amplitude does.
+int runSyntheticWalk(androidfilter::StepDetector& detector, double durationSeconds,
+                     double cadenceHz, double amplitudeMps2, double sampleRateHz,
+                     double noiseAmplitude = 0.0) {
+    NoiseSource noise;
+    int steps = 0;
+    int sampleCount = static_cast<int>(durationSeconds * sampleRateHz);
+    double dtSeconds = 1.0 / sampleRateHz;
+    for (int i = 0; i < sampleCount; ++i) {
+        double t = i * dtSeconds;
+        double magnitude = 9.81 + amplitudeMps2 * std::sin(2.0 * M_PI * cadenceHz * t) +
+                           noise.next(noiseAmplitude);
+        int64_t timestampNs = static_cast<int64_t>(t * 1e9);
+        if (detector.addSample(timestampNs, magnitude)) ++steps;
+    }
+    return steps;
+}
+
+void testStepDetectorCountsSyntheticWalkingSteps() {
+    androidfilter::StepDetector detector;
+    // 30 s at 1.9 steps/s -- an ordinary walking cadence -- with a 2.5 m/s^2
+    // swing, the low end of what walking produces.
+    int steps = runSyntheticWalk(detector, 30.0, 1.9, 2.5, 200.0);
+    // One step per cycle. Allow a couple either side for the smoothers'
+    // warm-up at the start of the trace.
+    expectNear(steps, 30.0 * 1.9, 2.0, "StepDetector counts a 1.9 Hz synthetic walk");
+    expectNear(detector.stepCount(), steps, 0.0, "StepDetector stepCount matches returned steps");
+}
+
+void testStepDetectorCountIsIndependentOfSampleRate() {
+    // The smoothers are driven by the true exponential of dt, not a fixed
+    // per-sample alpha, so the same motion must yield the same count whether
+    // the device reports at 100 Hz or 400 Hz. A rate-dependent count would
+    // mean stride calibration fitted on one device is wrong on another.
+    androidfilter::StepDetector slow;
+    androidfilter::StepDetector fast;
+    int slowSteps = runSyntheticWalk(slow, 20.0, 2.0, 3.0, 100.0);
+    int fastSteps = runSyntheticWalk(fast, 20.0, 2.0, 3.0, 400.0);
+    expectNear(slowSteps, fastSteps, 1.0, "StepDetector count is sample-rate independent");
+}
+
+void testStepDetectorIgnoresAStationaryPhone() {
+    androidfilter::StepDetector detector;
+    // A phone lying still shows roughly 0.05 m/s^2 of accelerometer noise --
+    // well inside the 0.8 m/s^2 threshold. Zero steps here is what keeps PDR
+    // from asserting walking speed while its owner stands still, which is
+    // precisely the "stopped but still shows movement" failure.
+    int steps = runSyntheticWalk(detector, 60.0, 0.0, 0.0, 200.0, /*noiseAmplitude=*/0.05);
+    expectNear(steps, 0.0, 0.0, "StepDetector reports no steps for a stationary phone");
+}
+
+void testStepDetectorIgnoresSlowCarryPostureChange() {
+    // Moving the phone from pocket to hand shifts the |accel| baseline
+    // permanently. That is a level change, not an excursion, so it must not
+    // register -- and the baseline must follow it rather than leaving the
+    // detector stuck above threshold forever after.
+    androidfilter::StepDetector detector;
+    int steps = 0;
+    double dtSeconds = 1.0 / 200.0;
+    for (int i = 0; i < 200 * 30; ++i) {
+        double t = i * dtSeconds;
+        // A 3 m/s^2 ramp spread over 10 s, then held.
+        double shift = std::min(3.0, std::max(0.0, (t - 5.0) / 10.0 * 3.0));
+        int64_t timestampNs = static_cast<int64_t>(t * 1e9);
+        if (detector.addSample(timestampNs, 9.81 + shift)) ++steps;
+    }
+    expectNear(steps, 0.0, 0.0, "StepDetector ignores a slow carry-posture change");
+}
+
+void testStepDetectorAdaptsToADampedCarry() {
+    // The case a fixed threshold got wrong. A phone in a pocket or a bag sees
+    // a fraction of the swing a phone in the hand does; simulated against a
+    // damped carry, the original fixed 0.8 m/s^2 threshold detected zero
+    // steps across three minutes of walking. The threshold now scales with
+    // the signal's own deviation, so the same gait registers whatever its
+    // amplitude.
+    androidfilter::StepDetector detector;
+    int steps = runSyntheticWalk(detector, 30.0, 1.8, /*amplitudeMps2=*/0.7, 200.0,
+                                 /*noiseAmplitude=*/0.05);
+    expectNear(steps, 30.0 * 1.8, 3.0, "StepDetector counts a damped-carry walk");
+}
+
+void testStepDetectorThresholdRestsOnItsFloorWhenStill() {
+    // The flip side of adapting: with nothing but noise to measure, the
+    // threshold must not follow it down, or the detector would tune itself
+    // onto its own noise floor and fire continuously while standing still.
+    androidfilter::StepDetector detector;
+    runSyntheticWalk(detector, 60.0, 0.0, 0.0, 200.0, /*noiseAmplitude=*/0.05);
+    expectNear(detector.thresholdMps2(), androidfilter::StepDetector::kMinThresholdMps2, 1e-9,
+               "StepDetector threshold rests on its floor when stationary");
+}
+
+void testStepDetectorRejectsSlowHandling() {
+    // Picking a phone up and setting it down swings |accel| by several
+    // m/s^2 -- past any threshold -- but over seconds rather than the
+    // fraction of a second an impact takes. Before the excursion-duration
+    // bound this produced 18 false steps in two minutes, each of which would
+    // have been offered to PDR as evidence of walking.
+    androidfilter::StepDetector detector;
+    int steps = runSyntheticWalk(detector, 120.0, /*cadenceHz=*/0.15, /*amplitudeMps2=*/2.5,
+                                 200.0, /*noiseAmplitude=*/0.25);
+    if (steps > 2) {
+        std::fprintf(stderr,
+            "FAIL: StepDetector counted %d steps from 0.15 Hz handling over 120 s -- the %.2fs "
+            "excursion bound should reject nearly all of them\n",
+            steps, androidfilter::StepDetector::kMaxExcursionSeconds);
+        ++gFailures;
+    }
+}
+
+void testStepDetectorRejectsImpactRinging() {
+    // A single footfall rings the accelerometer well above walking cadence.
+    // Without the minimum-interval guard each ring counts as its own step,
+    // which inflates cadence and hence implied speed. 8 Hz for 10 s is 80
+    // cycles; the 0.25 s guard caps it at 40.
+    androidfilter::StepDetector detector;
+    int steps = runSyntheticWalk(detector, 10.0, 8.0, 3.0, 400.0);
+    if (steps > 41) {
+        std::fprintf(stderr,
+            "FAIL: StepDetector counted %d steps from 8 Hz ringing -- the %.2fs minimum "
+            "interval should cap it near 40\n",
+            steps, androidfilter::StepDetector::kMinStepIntervalSeconds);
+        ++gFailures;
+    }
+}
+
+void testStepDetectorDoesNotFabricateAStepAcrossADataGap() {
+    // A dropped batch leaves a large dt. Restarting the smoothers there is
+    // what stops the resulting jump from being read as an excursion.
+    androidfilter::StepDetector detector;
+    for (int i = 0; i < 200; ++i) {
+        detector.addSample(static_cast<int64_t>(i * 5'000'000LL), 9.81);
+    }
+    int stepsBefore = detector.stepCount();
+    // 5 s gap, and the signal comes back 4 m/s^2 lower.
+    detector.addSample(6'000'000'000LL, 5.8);
+    detector.addSample(6'005'000'000LL, 5.8);
+    expectNear(detector.stepCount(), stepsBefore, 0.0,
+               "StepDetector fabricates no step across a data gap");
+}
+
+void testStepDetectorResetClearsAllState() {
+    androidfilter::StepDetector detector;
+    runSyntheticWalk(detector, 10.0, 2.0, 3.0, 200.0);
+    if (detector.stepCount() == 0) {
+        std::fprintf(stderr, "FAIL: StepDetector test setup produced no steps to reset\n");
+        ++gFailures;
+    }
+    detector.reset();
+    expectNear(detector.stepCount(), 0.0, 0.0, "StepDetector reset clears the step count");
+    expectNear(static_cast<double>(detector.lastStepTimestampNs()), 0.0, 0.0,
+               "StepDetector reset clears the last step timestamp");
+}
+
+void testStepDetectorTimestampsStepsWithinAStrideOfEachOther() {
+    // PDR derives speed from the interval between consecutive steps, so the
+    // timestamps have to land one gait cycle apart -- a correct *count* with
+    // clustered timestamps would still produce nonsense speeds.
+    androidfilter::StepDetector detector;
+    NoiseSource noise;
+    double cadenceHz = 2.0;
+    double dtSeconds = 1.0 / 200.0;
+    int64_t previousStepNs = 0;
+    double worstIntervalError = 0.0;
+    for (int i = 0; i < 200 * 20; ++i) {
+        double t = i * dtSeconds;
+        double magnitude = 9.81 + 3.0 * std::sin(2.0 * M_PI * cadenceHz * t) + noise.next(0.1);
+        int64_t timestampNs = static_cast<int64_t>(t * 1e9);
+        if (!detector.addSample(timestampNs, magnitude)) continue;
+        if (previousStepNs != 0) {
+            double interval = static_cast<double>(timestampNs - previousStepNs) / 1e9;
+            worstIntervalError = std::max(worstIntervalError, std::fabs(interval - 1.0 / cadenceHz));
+        }
+        previousStepNs = timestampNs;
+    }
+    expectNear(worstIntervalError, 0.0, 0.02,
+               "StepDetector step intervals match the synthetic gait period");
+}
+
 } // namespace
 
 int main() {
@@ -1191,6 +1398,17 @@ int main() {
     testDataLoggerRendersAbsentOptionalFieldsAsEmpty();
     testDataLoggerPreservesLatLonPrecision();
     testDataLoggerRestartClosesThePreviousSession();
+    testStepDetectorCountsSyntheticWalkingSteps();
+    testStepDetectorCountIsIndependentOfSampleRate();
+    testStepDetectorIgnoresAStationaryPhone();
+    testStepDetectorIgnoresSlowCarryPostureChange();
+    testStepDetectorAdaptsToADampedCarry();
+    testStepDetectorThresholdRestsOnItsFloorWhenStill();
+    testStepDetectorRejectsSlowHandling();
+    testStepDetectorRejectsImpactRinging();
+    testStepDetectorDoesNotFabricateAStepAcrossADataGap();
+    testStepDetectorResetClearsAllState();
+    testStepDetectorTimestampsStepsWithinAStrideOfEachOther();
 
     if (gFailures == 0) {
         std::printf("All native core tests passed.\n");

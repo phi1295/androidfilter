@@ -75,7 +75,7 @@ const char* logStreamHeader(LogStream stream) {
         case kLogMagnetometer:   return "timestamp_ns,mx_ut,my_ut,mz_ut\n";
         case kLogRotationVector: return "timestamp_ns,qx,qy,qz,qw\n";
         case kLogPressure:       return "timestamp_ns,pressure_hpa\n";
-        case kLogStepDetector:   return "timestamp_ns\n";
+        case kLogStepDetector:   return "timestamp_ns,source\n";
         case kLogGpsFix:
             return "timestamp_ns,lat_deg,lon_deg,alt_m,horiz_acc_m,speed_mps,bearing_deg,"
                    "speed_acc_mps,vert_acc_m,gate_evaluated,accepted_by_gate\n";
@@ -243,11 +243,12 @@ void DataLogger::logScalar(LogStream stream, int64_t timestampNs, double value) 
     appendRow(stream, row, n);
 }
 
-void DataLogger::logEvent(LogStream stream, int64_t timestampNs) {
-    if (!enabled(stream)) return;
+void DataLogger::logStepEvent(int64_t timestampNs, const char* source) {
+    if (!enabled(kLogStepDetector)) return;
     char row[kRowBufferSize];
-    int n = std::snprintf(row, sizeof(row), "%lld\n", static_cast<long long>(timestampNs));
-    appendRow(stream, row, n);
+    int n = std::snprintf(row, sizeof(row), "%lld,%s\n",
+                          static_cast<long long>(timestampNs), source);
+    appendRow(kLogStepDetector, row, n);
 }
 
 void DataLogger::logGpsFix(const GpsFixRecord& r) {

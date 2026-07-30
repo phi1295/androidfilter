@@ -60,7 +60,14 @@ object NativeEngine {
      * [accelVariance, stationaryVarianceThreshold, stationary(0/1),
      *  secondsSinceZupt, secondsSinceStep, lastGpsSpeedMps,
      *  pdrSuppressed(0/1), accelSampleIntervalSeconds,
-     *  lastGpsAccuracyMeters, secondsSinceGoodGpsFix].
+     *  lastGpsAccuracyMeters, secondsSinceGoodGpsFix,
+     *  stepCount, platformStepSensorPresent(0/1), platformStepCount].
+     *
+     * The last three exist because a zero step count is ambiguous on its
+     * own: the platform's TYPE_STEP_DETECTOR can be absent, or present and
+     * silent, and those look identical from outside. `stepCount` is the
+     * accelerometer detector that actually drives PDR; the two `platform`
+     * entries are recorded for comparison only.
      *
      * Deliberately outside [PositionUpdate] and the AIDL surface: this exists
      * to explain *this* app's behaviour, not to be consumed by other apps.

@@ -341,6 +341,16 @@ SensorEngine::~SensorEngine() {
 bool SensorEngine::start(const std::string& packageName, AttitudeSource attitudeSource) {
     if (running_.exchange(true)) return true; // already running
 
+    // Step counts are reported as "this session", and this object outlives a
+    // stop/start, so clear them here rather than letting a previous run's
+    // totals be read as the current one's.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stepDetector_.reset();
+        diagPlatformStepCount_ = 0;
+        diagLastStepNs_ = 0;
+    }
+
     stopRequested_ = false;
     thread_ = std::thread([this, packageName, attitudeSource] { threadMain(packageName, attitudeSource); });
     return true;
@@ -584,6 +594,9 @@ EngineDiagnostics SensorEngine::diagnostics() const {
     d.secondsSinceStep = (diagLastStepNs_ == 0 || diagNowNs_ == 0)
         ? -1.0
         : static_cast<double>(diagNowNs_ - diagLastStepNs_) / 1e9;
+    d.stepCount = stepDetector_.stepCount();
+    d.platformStepSensorPresent = diagPlatformStepSensorPresent_;
+    d.platformStepCount = diagPlatformStepCount_;
     return d;
 }
 
@@ -688,7 +701,10 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
         ASensorEventQueue_enableSensor(queue, rotationVector);
         ASensorEventQueue_setEventRate(queue, rotationVector, sampleIntervalUs(rotationVector));
     }
-    bool haveStepDetector = stepDetector != nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        diagPlatformStepSensorPresent_ = stepDetector != nullptr;
+    }
     if (stepDetector) {
         ASensorEventQueue_enableSensor(queue, stepDetector);
         ASensorEventQueue_setEventRate(queue, stepDetector, sampleIntervalUs(stepDetector));
@@ -739,6 +755,125 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
     // on this same thread, so no extra synchronization is needed beyond the
     // mutex_ already held for the whole event-processing block.
     bool isQuiescent = false;
+
+    // Everything PDR does with a footfall: derive its Weinberg step length
+    // from the swing window, sanity-check the speed that implies, and either
+    // feed the velocity correction, defer to GPS, or discard it. Factored out
+    // of the event switch because it is now invoked from the ACCELEROMETER
+    // case (where our own detector fires) rather than from a sensor case of
+    // its own; keeping it a lambda over threadMain's locals leaves the swing
+    // window and step-interval bookkeeping exactly where they were.
+    //
+    // Called with mutex_ held (every event is processed under it).
+    auto handleStep = [&](int64_t stepTimestampNs) {
+        diagLastStepNs_ = stepTimestampNs;
+        double stepDt = lastStepTimestampNs == 0
+            ? 0.0
+            : static_cast<double>(stepTimestampNs - lastStepTimestampNs) / 1e9;
+
+        if (haveState_ && haveStepWindowSample &&
+            stepDt >= kMinStepIntervalSeconds && stepDt <= kMaxStepIntervalSeconds) {
+            double swing = stepWindowMaxVerticalAccel - stepWindowMinVerticalAccel;
+            // Unscaled/unclamped "shape" of the swing, for the
+            // GPS-anchored calibration bookkeeping in onGpsFix.
+            double swingFactor = weinbergSwingFactor(swing);
+            double stepLength =
+                weinbergStepLengthMeters(swing, kWeinbergStepLengthConstant * strideCalibrator_.scale());
+            double impliedSpeed = stepLength / stepDt;
+
+            if (isQuiescent) {
+                // The accelerometer has been quiet enough for long enough
+                // that the device is confirmed stationary, so this "step" is
+                // a false positive -- handling the phone while standing still
+                // is enough to produce them. Acting on it would assert
+                // walking speed while the owner is standing, which is exactly
+                // the "stopped but still shows movement" failure. Drop it
+                // entirely, including from stride calibration, where it would
+                // contribute steps against no distance.
+            } else if (impliedSpeed > kMaxPlausiblePdrSpeedMps) {
+                // Treat the whole step as a misfire: skip both the velocity
+                // correction and the stride calibration accumulation below,
+                // since folding a bad swing into the calibrator would corrupt
+                // the fitted stride too.
+                LOGW("PDR step implies %.2f m/s (swing=%.2fm/s^2, stepDt=%.2fs), exceeding the %.1f "
+                     "m/s plausibility ceiling; treating as a misfire and skipping",
+                     impliedSpeed, swing, stepDt, kMaxPlausiblePdrSpeedMps);
+            } else if (lastGoodGpsFixNs_ != 0 &&
+                       static_cast<double>(monotonicNowNs() - lastGoodGpsFixNs_) / 1e9 <
+                           kPdrSuppressionAfterGpsSeconds &&
+                       !strideCalibrator_.calibrated()) {
+                // GPS is present and PDR has not yet earned the right to
+                // argue with it. Whether to defer turns on how trustworthy
+                // PDR is, not on GPS being pristine: measured with GPS at
+                // 1 Hz while walking, a *calibrated* PDR improves RMS
+                // position error from 1.0 m to 0.5 m, while an uncalibrated
+                // one degrades it to 6 m at a 15% stride error and 15 m at
+                // 30%. So an uncalibrated PDR always yields to GPS, and a
+                // calibrated one is allowed to help.
+                //
+                // The step still counts toward stride calibration below:
+                // those GPS-anchored segments are exactly how the stride gets
+                // fitted, so suppressing accumulation here would keep PDR
+                // permanently untrustworthy for the gap it exists to cover.
+                strideCalibrator_.addStepSwing(swingFactor);
+            } else {
+                Vector3 velocity = kalman_.velocity();
+                // Not gated in either branch below: PDR exists specifically
+                // to correct an already-diverged dead-reckoned estimate
+                // during a GPS gap, so rejecting a correction for being "too
+                // different" from the current (drifted) state would defeat
+                // its purpose.
+                double gaitHeadingRad = 0.0;
+                bool haveGaitHeading = headingEstimator_.computeHeading(gaitHeadingRad);
+                haveLastGaitHeading_ = haveGaitHeading;
+                if (haveGaitHeading) lastGaitHeadingRad_ = gaitHeadingRad;
+                if (haveGaitHeading) {
+                    // Preferred path: take direction from the gait itself and
+                    // magnitude from the step model, so the whole velocity
+                    // vector is built from independent evidence. Crucially
+                    // this does NOT reuse the filter's own velocity
+                    // direction, which is the drifted quantity -- reasserting
+                    // it every step is a positive feedback loop on heading
+                    // error (see heading_estimator.h).
+                    Vector3 pdrVelocity{
+                        impliedSpeed * std::sin(gaitHeadingRad),
+                        impliedSpeed * std::cos(gaitHeadingRad),
+                        velocity[2]};
+                    kalman_.updateVelocity(
+                        pdrVelocity, pdrVelocityStdDev(impliedSpeed), /*gate=*/false);
+                } else {
+                    // Fallback while the gait heading is unavailable (window
+                    // still filling, motion too isotropic to read a direction
+                    // from, or the 180-degree ambiguity never resolved
+                    // because GPS never saw us moving): rescale the existing
+                    // velocity, keeping its direction, but never by more than
+                    // kMaxPdrVelocityRescaleFactor in one step -- see that
+                    // constant for why an unbounded rescale produces position
+                    // jumps rather than the correction it intends.
+                    double horizontalSpeed =
+                        std::sqrt(velocity[0] * velocity[0] + velocity[1] * velocity[1]);
+                    if (horizontalSpeed >= kPdrMinDirectionSpeedMps) {
+                        double scale = std::min(impliedSpeed / horizontalSpeed,
+                                                kMaxPdrVelocityRescaleFactor);
+                        Vector3 pdrVelocity{
+                            velocity[0] * scale, velocity[1] * scale, velocity[2]};
+                        // Sized against the speed actually being asserted,
+                        // not the raw implied speed, so a clamped (partial)
+                        // correction doesn't claim more confidence than it's
+                        // entitled to.
+                        double appliedSpeed = horizontalSpeed * scale;
+                        kalman_.updateVelocity(
+                            pdrVelocity, pdrVelocityStdDev(appliedSpeed), /*gate=*/false);
+                    }
+                }
+
+                strideCalibrator_.addStepSwing(swingFactor);
+            }
+        }
+
+        lastStepTimestampNs = stepTimestampNs;
+        haveStepWindowSample = false;
+    };
 
     while (!stopRequested_.load()) {
         int ident = ALooper_pollOnce(1000 /* ms */, nullptr, nullptr, nullptr);
@@ -796,128 +931,16 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                     break;
                 }
                 case ASENSOR_TYPE_STEP_DETECTOR: {
-                    logger_.logEvent(kLogStepDetector, event.timestamp);
-                    diagLastStepNs_ = event.timestamp;
-                    double stepDt = lastStepTimestampNs == 0
-                        ? 0.0
-                        : static_cast<double>(event.timestamp - lastStepTimestampNs) / 1e9;
-
-                    if (haveState_ && haveStepWindowSample &&
-                        stepDt >= kMinStepIntervalSeconds && stepDt <= kMaxStepIntervalSeconds) {
-                        double swing = stepWindowMaxVerticalAccel - stepWindowMinVerticalAccel;
-                        // Unscaled/unclamped "shape" of the swing, for the
-                        // GPS-anchored calibration bookkeeping in onGpsFix.
-                        double swingFactor = weinbergSwingFactor(swing);
-                        double stepLength =
-                            weinbergStepLengthMeters(swing, kWeinbergStepLengthConstant * strideCalibrator_.scale());
-                        double impliedSpeed = stepLength / stepDt;
-
-                        if (isQuiescent) {
-                            // The accelerometer has been quiet enough for long
-                            // enough that the device is confirmed stationary,
-                            // so this "step" is a detector false positive --
-                            // handling the phone while standing still is
-                            // enough to produce them. Acting on it would
-                            // assert walking speed while the owner is
-                            // standing, which is exactly the "stopped but
-                            // still shows movement" failure. Drop it entirely,
-                            // including from stride calibration, where it
-                            // would contribute steps against no distance.
-                        } else if (impliedSpeed > kMaxPlausiblePdrSpeedMps) {
-                            // Treat the whole step as a misfire: skip both
-                            // the velocity correction and the stride
-                            // calibration accumulation below, since folding a
-                            // bad swing into the calibrator would corrupt the
-                            // fitted stride too.
-                            LOGW("PDR step implies %.2f m/s (swing=%.2fm/s^2, stepDt=%.2fs), exceeding the %.1f "
-                                 "m/s plausibility ceiling; treating as a misfire and skipping",
-                                 impliedSpeed, swing, stepDt, kMaxPlausiblePdrSpeedMps);
-                        } else if (lastGoodGpsFixNs_ != 0 &&
-                                   static_cast<double>(event.timestamp - lastGoodGpsFixNs_) / 1e9 <
-                                       kPdrSuppressionAfterGpsSeconds &&
-                                   !strideCalibrator_.calibrated()) {
-                            // GPS is present and PDR has not yet earned the
-                            // right to argue with it. Whether to defer turns
-                            // on how trustworthy PDR is, not on GPS being
-                            // pristine: measured with GPS at 1 Hz while
-                            // walking, a *calibrated* PDR improves RMS
-                            // position error from 1.0 m to 0.5 m, while an
-                            // uncalibrated one degrades it to 6 m at a 15%
-                            // stride error and 15 m at 30%. So an
-                            // uncalibrated PDR always yields to GPS, and a
-                            // calibrated one is allowed to help.
-                            //
-                            // The step still counts toward stride
-                            // calibration below: those GPS-anchored segments
-                            // are exactly how the stride gets fitted, so
-                            // suppressing accumulation here would keep PDR
-                            // permanently untrustworthy for the gap it exists
-                            // to cover.
-                            strideCalibrator_.addStepSwing(swingFactor);
-                        } else {
-                            Vector3 velocity = kalman_.velocity();
-                            // Not gated in either branch below: PDR exists
-                            // specifically to correct an already-diverged
-                            // dead-reckoned estimate during a GPS gap, so
-                            // rejecting a correction for being "too
-                            // different" from the current (drifted) state
-                            // would defeat its purpose.
-                            double gaitHeadingRad = 0.0;
-                            bool haveGaitHeading = headingEstimator_.computeHeading(gaitHeadingRad);
-                            haveLastGaitHeading_ = haveGaitHeading;
-                            if (haveGaitHeading) lastGaitHeadingRad_ = gaitHeadingRad;
-                            if (haveGaitHeading) {
-                                // Preferred path: take direction from the
-                                // gait itself and magnitude from the step
-                                // model, so the whole velocity vector is
-                                // built from independent evidence. Crucially
-                                // this does NOT reuse the filter's own
-                                // velocity direction, which is the drifted
-                                // quantity -- reasserting it every step is a
-                                // positive feedback loop on heading error
-                                // (see heading_estimator.h).
-                                Vector3 pdrVelocity{
-                                    impliedSpeed * std::sin(gaitHeadingRad),
-                                    impliedSpeed * std::cos(gaitHeadingRad),
-                                    velocity[2]};
-                                kalman_.updateVelocity(
-                                    pdrVelocity, pdrVelocityStdDev(impliedSpeed), /*gate=*/false);
-                            } else {
-                                // Fallback while the gait heading is
-                                // unavailable (window still filling, motion
-                                // too isotropic to read a direction from, or
-                                // the 180-degree ambiguity never resolved
-                                // because GPS never saw us moving): rescale
-                                // the existing velocity, keeping its
-                                // direction, but never by more than
-                                // kMaxPdrVelocityRescaleFactor in one step --
-                                // see that constant for why an unbounded
-                                // rescale produces position jumps rather than
-                                // the correction it intends.
-                                double horizontalSpeed =
-                                    std::sqrt(velocity[0] * velocity[0] + velocity[1] * velocity[1]);
-                                if (horizontalSpeed >= kPdrMinDirectionSpeedMps) {
-                                    double scale = std::min(impliedSpeed / horizontalSpeed,
-                                                            kMaxPdrVelocityRescaleFactor);
-                                    Vector3 pdrVelocity{
-                                        velocity[0] * scale, velocity[1] * scale, velocity[2]};
-                                    // Sized against the speed actually being
-                                    // asserted, not the raw implied speed, so
-                                    // a clamped (partial) correction doesn't
-                                    // claim more confidence than it's
-                                    // entitled to.
-                                    double appliedSpeed = horizontalSpeed * scale;
-                                    kalman_.updateVelocity(
-                                        pdrVelocity, pdrVelocityStdDev(appliedSpeed), /*gate=*/false);
-                                }
-                            }
-
-                            strideCalibrator_.addStepSwing(swingFactor);
-                        }
-                    }
-
-                    lastStepTimestampNs = event.timestamp;
-                    haveStepWindowSample = false;
+                    // Recorded and counted, but deliberately NOT acted on:
+                    // PDR is driven by our own accelerometer detector in the
+                    // ACCELEROMETER case below. This sensor is kept enabled
+                    // only so a session can show whether it fires at all and
+                    // how its cadence compares -- see step_detector.h for why
+                    // it stopped being trusted as the source of truth.
+                    // Feeding both would also double-count every footfall,
+                    // halving the step interval and doubling implied speed.
+                    logger_.logStepEvent(event.timestamp, "platform");
+                    ++diagPlatformStepCount_;
                     break;
                 }
                 case ASENSOR_TYPE_PRESSURE: {
@@ -952,6 +975,17 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                     // than waiting on the first GPS fix the way ZUPT itself
                     // has to.
                     double magnitude = norm(accelReading);
+
+                    // Our own footfall detection, off the same |accel| stream
+                    // the variance estimator below uses. Run before the
+                    // haveState_ guard so the step count is meaningful even
+                    // before the first GPS fix anchors the filter; the PDR
+                    // correction itself still waits for state, and is applied
+                    // further down once this sample has been folded into the
+                    // swing window.
+                    bool stepDetected = stepDetector_.addSample(event.timestamp, magnitude);
+                    if (stepDetected) logger_.logStepEvent(event.timestamp, "accel");
+
                     double varianceDt = lastVarianceTimestampNs == 0
                         ? 0.0
                         : static_cast<double>(event.timestamp - lastVarianceTimestampNs) / 1e9;
@@ -979,16 +1013,23 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                     if (!quiescentLongEnough) {
                         if (movingSinceNs == 0) movingSinceNs = event.timestamp;
                         double movingFor = static_cast<double>(event.timestamp - movingSinceNs) / 1e9;
-                        if (!warnedStepDetectorSilent && haveStepDetector &&
-                            diagLastStepNs_ == 0 && movingFor >= kStepDetectorSilenceWarningSeconds) {
+                        if (!warnedStepDetectorSilent && diagLastStepNs_ == 0 &&
+                            movingFor >= kStepDetectorSilenceWarningSeconds) {
                             warnedStepDetectorSilent = true;
-                            LOGW("Step detector enabled but has produced NO events after %.0fs of "
-                                 "detected motion. On Android 10+ this almost always means the "
-                                 "ACTIVITY_RECOGNITION permission is missing or denied: the sensor "
-                                 "enumerates and enables successfully but never fires. PDR and "
-                                 "stride calibration are offline; dead reckoning is running on the "
-                                 "IMU alone and will diverge.",
-                                 movingFor);
+                            // Now a genuine anomaly rather than a
+                            // configuration problem: this detector reads the
+                            // same accelerometer stream that just reported
+                            // motion, so sustained movement with no footfall
+                            // means the motion isn't gait-shaped (a vehicle,
+                            // say) or the threshold is wrong for how this
+                            // device is being carried.
+                            LOGW("No steps detected after %.0fs of detected motion, from %d "
+                                 "accelerometer samples. PDR and stride calibration are idle; "
+                                 "dead reckoning is running on the IMU alone. Platform "
+                                 "TYPE_STEP_DETECTOR: %s, %d events.",
+                                 movingFor, stepDetector_.stepCount(),
+                                 diagPlatformStepSensorPresent_ ? "present" : "ABSENT",
+                                 diagPlatformStepCount_);
                         }
                     } else {
                         movingSinceNs = 0;
@@ -1031,6 +1072,13 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                             stepWindowMaxVerticalAccel = worldAccel[2];
                             haveStepWindowSample = true;
                         }
+
+                        // After the window update above, so the swing this
+                        // step is measured from includes the sample that
+                        // completed it. handleStep resets the window, so the
+                        // next step's swing starts accumulating cleanly from
+                        // the following sample.
+                        if (stepDetected) handleStep(event.timestamp);
 
                         double dt = lastAccelTimestampNs_ == 0
                             ? 0.0

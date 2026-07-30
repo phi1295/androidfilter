@@ -51,13 +51,13 @@
     <string name="logging_share_chooser_title">Share logging session</string>
     <string name="logging_no_session_yet">No sessions recorded yet.</string>
     <string name="logging_share_target_format">Share would send: %1$s\n(%2$d files, recorded %3$d min ago)</string>
-    <string name="logging_step_detector_empty">Warning: this session recorded ZERO step events. PDR and stride calibration were not running — check that the Physical Activity permission is granted.</string>
+    <string name="logging_step_detector_empty">Warning: this session recorded ZERO step events, so PDR and stride calibration never ran. Steps come from the accelerometer, so this is not a permission problem — the walk may have been too short, or the phone carried in a way the detector does not see.</string>
     <string name="stream_accelerometer">Accelerometer (raw, high rate)</string>
     <string name="stream_gyroscope">Gyroscope (raw, high rate)</string>
     <string name="stream_magnetometer">Magnetometer (uncalibrated, high rate)</string>
     <string name="stream_rotation_vector">Rotation vector (platform fusion, high rate)</string>
     <string name="stream_pressure">Barometric pressure</string>
-    <string name="stream_step_detector">Step detector events</string>
+    <string name="stream_step_detector">Step events (accelerometer + platform, tagged by source)</string>
     <string name="stream_gps_fix">GPS fixes (incl. outlier-gate outcome)</string>
     <string name="stream_filter_state">Filter state (position, lat/lon, headings)</string>
 </resources>
