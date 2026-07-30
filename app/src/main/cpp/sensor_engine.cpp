@@ -146,6 +146,14 @@ constexpr double kPdrMinDirectionSpeedMps = 0.2; // below this, current velocity
 constexpr double kPdrSpeedRelativeStdDev = 0.20; // 20% of implied speed, 1-sigma -- uncalibrated step-length model
 constexpr double kPdrSpeedMinStdDev = 0.2; // m/s, floor for slow/short steps
 
+// 1-sigma heading uncertainty attached to a PDR velocity correction. The
+// gait figure is what the PCA estimator measured against GPS course on a
+// real walk (25.6 degrees median); the floor keeps a very steadily-carried
+// phone from claiming a heading better than this pipeline has ever
+// demonstrated.
+constexpr double kGaitHeadingStdDevRad = 0.45; // ~26 degrees
+constexpr double kMinHeadingStdDevRad = 0.15;  // ~9 degrees
+
 // Ceiling on how much a single PDR step may *rescale* the current velocity
 // (impliedSpeed / horizontalSpeed). Without this the ratio is unbounded:
 // a filter velocity that has sagged to just over kPdrMinDirectionSpeedMps
@@ -589,6 +597,14 @@ void SensorEngine::onGpsFix(double latitudeDeg, double longitudeDeg, double alti
             // is only meaningful when actually moving.
             headingEstimator_.observeReferenceCourse(bearingRad);
 
+            // Same observation, used for the other heading source: how far
+            // the phone's own facing differs from the direction of travel.
+            // The compass gives the first for free and never drifts; this
+            // supplies what it cannot know.
+            const Matrix3& bodyToWorld = attitude_.rotationBodyToWorld();
+            deviceHeadingOffset_.observe(std::atan2(bodyToWorld[0][1], bodyToWorld[1][1]),
+                                         bearingRad);
+
             Vector3 currentVelocity = kalman_.velocity();
             double currentHorizontalSpeed =
                 std::sqrt(currentVelocity[0] * currentVelocity[0] + currentVelocity[1] * currentVelocity[1]);
@@ -931,6 +947,31 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
             haveLastGaitHeading_ = haveGaitHeading;
             if (haveGaitHeading) lastGaitHeadingRad_ = gaitHeadingRad;
 
+            // Prefer the compass over the gait estimator when the carry
+            // offset has been learned. That ordering is measured, not
+            // assumed: on a logged walk, device yaw corrected by this offset
+            // sat 11.1 degrees from GPS course at the median (held out --
+            // each fix predicted before it was learned from), against the
+            // gait PCA's 25.6 on the same walk. The compass is also
+            // available continuously, where the gait heading appears only
+            // when the motion is anisotropic enough to read an axis from.
+            //
+            // 1-sigma heading uncertainty travels with it, because heading
+            // error is now the dominant term in a GPS-free stretch and the
+            // velocity update below has no other way to express that the
+            // direction is the weak part of what PDR is asserting.
+            double headingRad = gaitHeadingRad;
+            bool haveHeading = haveGaitHeading;
+            double headingStdDevRad = kGaitHeadingStdDevRad;
+            if (deviceHeadingOffset_.confident()) {
+                const Matrix3& bodyToWorld = attitude_.rotationBodyToWorld();
+                double deviceYaw = std::atan2(bodyToWorld[0][1], bodyToWorld[1][1]);
+                headingRad = deviceHeadingOffset_.headingRad(deviceYaw);
+                haveHeading = true;
+                headingStdDevRad = std::max(deviceHeadingOffset_.spreadRad(),
+                                            kMinHeadingStdDevRad);
+            }
+
             if (isQuiescent) {
                 // The accelerometer has been quiet enough for long enough
                 // that the device is confirmed stationary, so this "step" is
@@ -973,7 +1014,7 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                 // during a GPS gap, so rejecting a correction for being "too
                 // different" from the current (drifted) state would defeat
                 // its purpose.
-                if (haveGaitHeading) {
+                if (haveHeading) {
                     // Preferred path: take direction from the gait itself and
                     // magnitude from the step model, so the whole velocity
                     // vector is built from independent evidence. Crucially
@@ -982,11 +1023,20 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                     // it every step is a positive feedback loop on heading
                     // error (see heading_estimator.h).
                     Vector3 pdrVelocity{
-                        impliedSpeed * std::sin(gaitHeadingRad),
-                        impliedSpeed * std::cos(gaitHeadingRad),
+                        impliedSpeed * std::sin(headingRad),
+                        impliedSpeed * std::cos(headingRad),
                         velocity[2]};
-                    kalman_.updateVelocity(
-                        pdrVelocity, pdrVelocityStdDev(impliedSpeed), /*gate=*/false);
+                    // The across-track component of the velocity error is
+                    // speed * sin(heading error), which at walking pace and
+                    // a 10-degree heading is comparable to the speed error
+                    // itself -- so the update must not claim the speed
+                    // uncertainty alone, or the filter will absorb a
+                    // confidently wrong direction.
+                    Vector3 stdDev = pdrVelocityStdDev(impliedSpeed);
+                    double acrossTrack = impliedSpeed * std::sin(headingStdDevRad);
+                    stdDev[0] = std::max(stdDev[0], acrossTrack);
+                    stdDev[1] = std::max(stdDev[1], acrossTrack);
+                    kalman_.updateVelocity(pdrVelocity, stdDev, /*gate=*/false);
                 } else {
                     // Fallback while the gait heading is unavailable (window
                     // still filling, motion too isotropic to read a direction

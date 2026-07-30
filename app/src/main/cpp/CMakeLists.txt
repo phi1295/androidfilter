@@ -27,6 +27,8 @@ add_library(filter_core STATIC
     stride_calibrator.cpp
     step_detector.h
     step_detector.cpp
+    device_heading_offset.h
+    device_heading_offset.cpp
 )
 target_include_directories(filter_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(filter_core PRIVATE -O3 -Wall -Wextra)

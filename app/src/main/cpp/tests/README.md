@@ -12,7 +12,7 @@ g++ -std=c++17 -O2 -Wall -Wextra \
   tests/kalman_core_test.cpp \
   kalman_filter.cpp attitude_estimator.cpp geo_utils.cpp pdr_utils.cpp \
   magnetometer_calibrator.cpp heading_estimator.cpp data_logger.cpp \
-  stride_calibrator.cpp step_detector.cpp \
+  stride_calibrator.cpp step_detector.cpp device_heading_offset.cpp \
   -o /tmp/kalman_core_test
 /tmp/kalman_core_test
 ```

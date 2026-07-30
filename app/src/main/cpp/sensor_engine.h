@@ -8,6 +8,7 @@
 
 #include "attitude_estimator.h"
 #include "data_logger.h"
+#include "device_heading_offset.h"
 #include "geo_utils.h"
 #include "heading_estimator.h"
 #include "kalman_filter.h"
@@ -220,6 +221,13 @@ private:
     // thread and re-anchored against GPS course by onGpsFix, so -- like the
     // barometer and step-calibration state -- it lives under mutex_.
     HeadingEstimator headingEstimator_;
+    // Learns how this phone is held relative to the direction its owner
+    // walks, so the compass-referenced device yaw can be used as a travel
+    // heading during a GPS gap. Measured on a logged walk at 11.1 degrees
+    // median held-out error against the gait estimator's 25.6 -- see
+    // device_heading_offset.h. Fed by onGpsFix, read by the step handler,
+    // both under mutex_.
+    DeviceHeadingOffset deviceHeadingOffset_;
     GeoOrigin origin_;
     bool haveState_ = false;
     int64_t lastGyroTimestampNs_ = 0;

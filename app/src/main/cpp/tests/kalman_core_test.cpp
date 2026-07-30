@@ -13,6 +13,7 @@
 
 #include "../attitude_estimator.h"
 #include "../data_logger.h"
+#include "../device_heading_offset.h"
 #include "../geo_utils.h"
 #include "../heading_estimator.h"
 #include "../kalman_filter.h"
@@ -1397,6 +1398,90 @@ void testDivergedFilterRecoversWithinSecondsOfHonestFixes() {
     expectNear(speed, 0.0, 1.5, "diverged filter sheds its phantom velocity");
 }
 
+// --- DeviceHeadingOffset ------------------------------------------------
+//
+// The compass never drifts, but it reports where the *phone* points, not
+// where its owner walks. These cover learning the difference. Measured on a
+// real walk this beat the gait-derived heading 11.1 degrees to 25.6 at the
+// median, which is why it is now the preferred source.
+
+void testDeviceHeadingOffsetLearnsAConstantCarryAngle() {
+    androidfilter::DeviceHeadingOffset offset;
+    const double carry = 0.35; // phone held 20 degrees off the walking line
+    const double course = 1.0;
+    for (int i = 0; i < 60; ++i) offset.observe(course + carry, course);
+    expectAngleNear(offset.offsetRad(), carry, 0.02, "learns a constant carry angle");
+    expectAngleNear(offset.headingRad(course + carry), course, 0.02,
+                    "recovers travel heading from device yaw");
+    if (!offset.confident()) {
+        std::fprintf(stderr, "FAIL: 60 consistent observations did not reach confidence\n");
+        ++gFailures;
+    }
+}
+
+void testDeviceHeadingOffsetAveragesAcrossTheWrap() {
+    // The offset can sit near +/-180 degrees, where a plain running mean of
+    // raw angles averages two nearly-identical headings into one pointing the
+    // opposite way. Walking due north with the phone facing backwards is
+    // exactly that case.
+    androidfilter::DeviceHeadingOffset offset;
+    const double carry = M_PI - 0.05;
+    for (int i = 0; i < 60; ++i) {
+        // Alternate either side of the wrap, which is what breaks a naive mean.
+        double jitter = (i % 2 == 0) ? 0.08 : -0.08;
+        offset.observe(androidfilter::wrapAngleToPi(carry + jitter), 0.0);
+    }
+    expectAngleNear(offset.offsetRad(), carry, 0.05, "averages correctly across the +/-180 wrap");
+}
+
+void testDeviceHeadingOffsetDeclinesUntilItHasEnoughObservations() {
+    androidfilter::DeviceHeadingOffset offset;
+    for (int i = 0; i < androidfilter::DeviceHeadingOffset::kMinObservations - 1; ++i) {
+        offset.observe(1.2, 1.0);
+    }
+    if (offset.confident()) {
+        std::fprintf(stderr,
+            "FAIL: reported confidence before kMinObservations -- one bad GPS course would "
+            "then define the carry angle for a whole gap\n");
+        ++gFailures;
+    }
+}
+
+void testDeviceHeadingOffsetDeclinesWhenThePhoneIsHandledFreely() {
+    // A phone waved around has no single carry angle, and asserting one would
+    // be worse than declining -- PDR would aim confidently in a direction
+    // nothing supports.
+    androidfilter::DeviceHeadingOffset offset;
+    for (int i = 0; i < 200; ++i) {
+        double wild = std::sin(i * 1.7) * 2.0; // +/-115 degrees, no consistent angle
+        offset.observe(androidfilter::wrapAngleToPi(1.0 + wild), 1.0);
+    }
+    if (offset.confident()) {
+        std::fprintf(stderr,
+            "FAIL: reported confidence with %.0f degrees of scatter -- the constant-offset "
+            "model has clearly failed there\n", offset.spreadRad() * 180.0 / M_PI);
+        ++gFailures;
+    }
+}
+
+void testDeviceHeadingOffsetFollowsAChangeOfGrip() {
+    androidfilter::DeviceHeadingOffset offset;
+    for (int i = 0; i < 60; ++i) offset.observe(1.0 + 0.3, 1.0);
+    // Phone re-gripped: carry angle shifts by 40 degrees.
+    for (int i = 0; i < 60; ++i) offset.observe(1.0 + 1.0, 1.0);
+    expectAngleNear(offset.offsetRad(), 1.0, 0.1, "follows a change of grip");
+}
+
+void testDeviceHeadingOffsetResetClearsEverything() {
+    androidfilter::DeviceHeadingOffset offset;
+    for (int i = 0; i < 60; ++i) offset.observe(1.3, 1.0);
+    offset.reset();
+    if (offset.haveOffset() || offset.confident()) {
+        std::fprintf(stderr, "FAIL: reset left the offset in place\n");
+        ++gFailures;
+    }
+}
+
 // --- StepDetector -------------------------------------------------------
 //
 // These exist because the platform's TYPE_STEP_DETECTOR proved unusable in
@@ -1688,6 +1773,12 @@ int main() {
     testInflatingUncertaintyLetsAForcedFixActuallyLand();
     testInflateUncertaintyNeverLowersUncertainty();
     testDivergedFilterRecoversWithinSecondsOfHonestFixes();
+    testDeviceHeadingOffsetLearnsAConstantCarryAngle();
+    testDeviceHeadingOffsetAveragesAcrossTheWrap();
+    testDeviceHeadingOffsetDeclinesUntilItHasEnoughObservations();
+    testDeviceHeadingOffsetDeclinesWhenThePhoneIsHandledFreely();
+    testDeviceHeadingOffsetFollowsAChangeOfGrip();
+    testDeviceHeadingOffsetResetClearsEverything();
     testStepDetectorCountsSyntheticWalkingSteps();
     testStepDetectorCountIsIndependentOfSampleRate();
     testStepDetectorIgnoresAStationaryPhone();

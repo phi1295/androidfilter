@@ -327,6 +327,56 @@ closes it is changing one of those inputs: fixing the phone's position
 heading become stable, or a foot-mounted IMU where per-step ZUPT brings
 drift to 1-2% of distance travelled, or map matching, or vision.
 
+### The compass was already there; it was the misalignment that was missing
+
+Android's `TYPE_ROTATION_VECTOR` is a 9-axis fusion including the
+magnetometer, so the device yaw this app already consumes *is* a compass
+heading, referenced to magnetic north and free of the unbounded drift an
+integrated gyro would show. A logged walk confirms it: the mean offset
+between device yaw and GPS course was +13 degrees over the first half of the
+walk and +12 over the second.
+
+So the compass was never the problem. The problem is that it reports where
+the *phone* points, not where its owner walks, and on the same walk that
+error decomposes cleanly:
+
+| | |
+|---|---|
+| device yaw vs GPS course, total | median 14.1 deg, p90 71.3 |
+| constant part (how it is held) | +12.7 deg |
+| what remains after removing it | median 8.7 deg, p90 62.3 |
+
+`DeviceHeadingOffset` learns that constant part from GPS course whenever the
+walker is moving fast enough for course to mean anything, and applies it when
+GPS is gone. Replayed over the logged walk predicting each fix *before*
+learning from it -- so, held out, the way a gap would experience it:
+
+| heading source | median | p75 | p90 |
+|---|---|---|---|
+| raw compass (phone yaw) | 14.1 deg | 25.8 | 71.3 |
+| **compass + learned offset** | **11.1 deg** | 25.7 | 55.3 |
+| gait heading (PCA) | 25.6 deg | 40.5 | 87.7 |
+
+The compass corrected for carry is 2.3x better than the gait-derived heading
+this project built for the purpose, and it is available continuously rather
+than only when the motion is anisotropic enough to read an axis from. It is
+now the preferred source, with the gait heading as fallback. Over a 300 m
+GPS-free stretch that is about 58 m of cross-track error at the median,
+against roughly 130 m for the gait heading.
+
+The heading's 1-sigma uncertainty now travels with the PDR velocity update.
+Across-track velocity error is `speed * sin(heading error)`, which at walking
+pace and 10 degrees is comparable to the speed error itself, so a correction
+that claimed only the speed uncertainty would have the filter absorbing a
+confidently wrong direction.
+
+The remaining limitation is honest and unavoidable: the offset is only
+observable while GPS is present. Re-gripping the phone mid-gap invalidates it
+with nothing available to notice, which is what the p90 above is made of. The
+observed spread is tracked alongside the offset so that confidence is sized
+rather than assumed, and a phone handled too freely for one offset to
+describe is declined outright.
+
 ### Heading is the remaining blocker for GPS-free accuracy
 
 With distance now handled -- the stride fits, and the step detector matches
