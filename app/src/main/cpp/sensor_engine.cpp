@@ -892,6 +892,25 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                 weinbergStepLengthMeters(swing, kWeinbergStepLengthConstant * strideCalibrator_.scale());
             double impliedSpeed = stepLength / stepDt;
 
+            // Evaluated on every step, not only on the steps that end up
+            // driving a velocity correction. The estimator is fed samples
+            // continuously but used to be *queried* only in the final branch
+            // below, which is skipped for as long as PDR is standing down to
+            // GPS -- that is, for the whole period GPS is available. A logged
+            // walk shows the cost exactly: not one gait heading existed
+            // before the stride calibrated at t=190 s, and all 945 of them
+            // appeared afterwards. The estimator was therefore blind through
+            // the entire stretch where GPS could have anchored its
+            // 180-degree ambiguity, and had nothing ready for the moment GPS
+            // went away -- which is the only moment it exists for. Querying
+            // it here also makes it visible in the logs from the first step,
+            // so its accuracy can be measured against GPS course rather than
+            // inferred.
+            double gaitHeadingRad = 0.0;
+            bool haveGaitHeading = headingEstimator_.computeHeading(gaitHeadingRad);
+            haveLastGaitHeading_ = haveGaitHeading;
+            if (haveGaitHeading) lastGaitHeadingRad_ = gaitHeadingRad;
+
             if (isQuiescent) {
                 // The accelerometer has been quiet enough for long enough
                 // that the device is confirmed stationary, so this "step" is
@@ -934,10 +953,6 @@ void SensorEngine::threadMain(std::string packageName, AttitudeSource attitudeSo
                 // during a GPS gap, so rejecting a correction for being "too
                 // different" from the current (drifted) state would defeat
                 // its purpose.
-                double gaitHeadingRad = 0.0;
-                bool haveGaitHeading = headingEstimator_.computeHeading(gaitHeadingRad);
-                haveLastGaitHeading_ = haveGaitHeading;
-                if (haveGaitHeading) lastGaitHeadingRad_ = gaitHeadingRad;
                 if (haveGaitHeading) {
                     // Preferred path: take direction from the gait itself and
                     // magnitude from the step model, so the whole velocity

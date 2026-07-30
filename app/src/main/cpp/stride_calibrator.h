@@ -94,7 +94,15 @@ public:
     static constexpr double kMinDistanceForConfidenceMeters = 100.0;
     static constexpr double kMaxHorizontalAccuracyMeters = 15.0;
     static constexpr double kMinScale = 0.5;
-    static constexpr double kMaxScale = 2.0;
+    // Raised from 2.0 once a real walk fitted 1.923 -- a legitimate value
+    // that had all but reached the old ceiling. A phone held steady and
+    // watched transmits so little of each footfall that the Weinberg
+    // constant genuinely needs roughly doubling, and a bag would need more
+    // still, so 2.0 was clamping honest fits rather than catching absurd
+    // ones. 3.0 still bounds the nonsense (a scale that high means the swing
+    // measurement has broken down, not that the stride is long) while
+    // leaving damped carries room to fit.
+    static constexpr double kMaxScale = 3.0;
 
     // A fitted stride is only valid for the carry position it was fitted in.
     // The Weinberg model reads step length from the vertical acceleration

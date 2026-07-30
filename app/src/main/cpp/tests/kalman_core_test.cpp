@@ -859,7 +859,10 @@ void testStrideCalibratorPinnedFitDoesNotCountAsCalibrated() {
     // as calibrated, so PDR was licensed to argue with GPS -- and drove the
     // filter to 14 m/s against a true 1.3 for the next 27 s.
     androidfilter::StrideCalibrator calibrator;
-    walkRoute(calibrator, /*trueScale=*/2.5, /*legLengthMeters=*/50.0, /*legs=*/8);
+    // Comfortably past kMaxScale, so the test keeps testing the clamp rather
+    // than the particular ceiling value -- raising the ceiling once already
+    // turned this into a pass by accident.
+    walkRoute(calibrator, /*trueScale=*/5.0, /*legLengthMeters=*/50.0, /*legs=*/8);
     expectNear(calibrator.scale(), androidfilter::StrideCalibrator::kMaxScale, 1e-9,
                "a fit past the ceiling is clamped to it");
     if (!calibrator.scalePinnedAtLimit()) {
@@ -879,7 +882,7 @@ void testStrideCalibratorStillAppliesAPinnedScale() {
     // than the ceiling is better served by the ceiling than by 1.0; what it
     // loses is the right to claim confidence, not the estimate itself.
     androidfilter::StrideCalibrator calibrator;
-    walkRoute(calibrator, /*trueScale=*/2.5, /*legLengthMeters=*/50.0, /*legs=*/8);
+    walkRoute(calibrator, /*trueScale=*/5.0, /*legLengthMeters=*/50.0, /*legs=*/8);
     if (calibrator.scale() <= 1.0) {
         std::fprintf(stderr, "FAIL: a pinned fit fell back to the unfitted scale\n");
         ++gFailures;

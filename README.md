@@ -243,6 +243,52 @@ not -- the step-discard-while-quiescent guard was in place and simply was not
 armed at the moment it was needed. Real walking clears the threshold
 continuously, so requiring it to persist costs nothing there.
 
+### The gait heading estimator was starved of the period it needed
+
+`HeadingEstimator` is fed world-frame horizontal acceleration on every
+accelerometer sample, but it used to be *queried* only in the final branch of
+the step handler -- the branch that applies a PDR velocity correction. That
+branch is skipped for as long as PDR is standing down to GPS, which is the
+whole period GPS is available.
+
+A logged walk makes the cost exact: not one gait heading existed before the
+stride calibrated at t=190 s, and all 945 of them appeared in the 39 s
+afterwards. So the estimator was blind through the entire stretch where GPS
+course could have anchored its 180-degree ambiguity, and had nothing ready
+for the moment GPS went away -- the only moment it exists for. It is now
+evaluated on every step regardless of which branch follows, which also makes
+it visible in `filter_state.csv` from the first step, so its accuracy can be
+*measured* against GPS course instead of inferred.
+
+The signal was never the problem. Running PCA over the logged accelerometer
+trace, 61% of two-second windows clear the 2.0 anisotropy bar (median ratio
+2.37), so a dominant axis of horizontal acceleration is usually there to be
+found.
+
+### Heading is the remaining blocker for GPS-free accuracy
+
+With distance now handled -- the stride fits, and the step detector matches
+the platform sensor to within 1% -- heading is what stands between this and
+the 15 m target. Measured against GPS course on a real walk:
+
+| source | median error | p90 |
+|---|---|---|
+| device yaw (where the phone points) | 20.7 deg | 80.1 |
+| filter velocity heading | 27.8 deg | 143.1 |
+
+Device yaw is the best of them and still not enough. It is not a sensing
+problem -- the platform rotation vector is magnetometer-referenced, so the
+absolute direction is sound -- it is that the phone is not pointed along the
+direction of travel, and the offset between the two is not constant. Learned
+with a 10 s time constant and then used to *predict* (not fit) the next
+course, it gives 16.8 deg median, and the offset itself wanders from -4 deg
+to +41 deg across the walk. At 16.8 deg, a four-minute GPS-free stretch at
+walking pace accumulates roughly 90 m of cross-track error against a 15 m
+target.
+
+So the honest position is that none of the three heading sources is good
+enough on its own, and the fix is not more tuning of any one of them.
+
 ### A stride fit belongs to one carry position
 
 The answer to "does the phone have to stay in the same place" is: for step
