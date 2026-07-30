@@ -84,6 +84,22 @@
             </intent-filter>
         </service>
 
+        <!-- Lets LoggingActivity's share button hand a logged session to
+             Android's share sheet as a content:// Uri. Needed because
+             Android/data/<pkg>/files (where sessions are written; see
+             LoggingActivity) is invisible to ordinary file manager apps on
+             Android 11+; sharing a Uri sidesteps that entirely instead of
+             requiring the user to locate the files themselves. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <!-- System-only broadcasts (BOOT_COMPLETED is protected by the
              RECEIVE_BOOT_COMPLETED permission on the sender side, and
              MY_PACKAGE_REPLACED can only originate from the OS), so this is

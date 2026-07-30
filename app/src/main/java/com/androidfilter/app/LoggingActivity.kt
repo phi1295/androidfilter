@@ -1,5 +1,6 @@
 package com.androidfilter.app
 
+import android.content.Intent
 import android.os.Bundle
 import android.widget.Button
 import android.widget.CheckBox
@@ -7,7 +8,9 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import java.io.File
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -34,6 +37,7 @@ class LoggingActivity : AppCompatActivity() {
     private lateinit var streamContainer: LinearLayout
     private lateinit var statusText: TextView
     private lateinit var toggleButton: Button
+    private lateinit var shareButton: Button
 
     private val checkBoxes = mutableMapOf<NativeEngine.LogStream, CheckBox>()
     private var activeSessionDirectory: File? = null
@@ -45,9 +49,11 @@ class LoggingActivity : AppCompatActivity() {
         streamContainer = findViewById(R.id.streamContainer)
         statusText = findViewById(R.id.loggingStatusText)
         toggleButton = findViewById(R.id.loggingToggleButton)
+        shareButton = findViewById(R.id.shareLogsButton)
 
         buildStreamCheckBoxes()
         toggleButton.setOnClickListener { toggleLogging() }
+        shareButton.setOnClickListener { shareLastSession() }
     }
 
     override fun onResume() {
@@ -97,7 +103,11 @@ class LoggingActivity : AppCompatActivity() {
 
     private fun toggleLogging() {
         if (NativeEngine.nativeIsLoggingActive()) {
+            // Stop (which flushes and closes the CSVs) before the directory
+            // is eligible to share -- sharing a still-open session would zip
+            // whatever happened to be flushed, not the complete files.
             NativeEngine.nativeStopLogging()
+            activeSessionDirectory = null
             renderState()
             return
         }
@@ -120,6 +130,8 @@ class LoggingActivity : AppCompatActivity() {
         renderState()
     }
 
+    private fun logsRootDirectory(): File = File(getExternalFilesDir(null), "logs")
+
     /**
      * A fresh timestamped directory per session, under the app's external
      * files dir so it's reachable over adb/MTP without any storage
@@ -127,7 +139,50 @@ class LoggingActivity : AppCompatActivity() {
      */
     private fun newSessionDirectory(): File {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        return File(File(getExternalFilesDir(null), "logs"), "session_$stamp").apply { mkdirs() }
+        return File(logsRootDirectory(), "session_$stamp").apply { mkdirs() }
+    }
+
+    /**
+     * The most recently created session directory, found by scanning rather
+     * than by remembering it in memory -- sharing should work even if this
+     * activity was recreated (rotation, or reopened after the process died)
+     * between recording a session and sharing it.
+     */
+    private fun mostRecentSessionDirectory(): File? =
+        logsRootDirectory().listFiles { file -> file.isDirectory }
+            ?.maxByOrNull { it.lastModified() }
+
+    /**
+     * Zips the most recent completed session and hands it to Android's share
+     * sheet. This exists specifically because sessions live under
+     * Android/data/<pkg>/files, which scoped storage hides from ordinary file
+     * manager apps on Android 11+ -- the files are real, but not reachable by
+     * browsing, only by adb or by an app-mediated path like this one.
+     */
+    private fun shareLastSession() {
+        val session = mostRecentSessionDirectory()
+        val files = session?.listFiles { file -> file.isFile }
+        if (session == null || files.isNullOrEmpty()) {
+            Toast.makeText(this, R.string.logging_no_session_to_share, Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val exportsDir = File(cacheDir, "log_exports").apply { mkdirs() }
+        val zipFile = File(exportsDir, "${session.name}.zip")
+        try {
+            LogArchiver.zipDirectory(session, zipFile)
+        } catch (e: IOException) {
+            Toast.makeText(this, R.string.logging_export_failed, Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", zipFile)
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/zip"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(sendIntent, getString(R.string.logging_share_chooser_title)))
     }
 
     private fun renderState() {
@@ -136,6 +191,10 @@ class LoggingActivity : AppCompatActivity() {
         // Selection is baked into a session at start, so let it read as
         // fixed for the duration rather than implying a live change.
         checkBoxes.values.forEach { it.isEnabled = !active }
+        // Disabled while recording: the most-recent session would be the one
+        // still being written, and zipping it mid-write would share
+        // incomplete files rather than the finished session.
+        shareButton.isEnabled = !active
 
         statusText.text = if (active) {
             getString(R.string.logging_active_format, activeSessionDirectory?.absolutePath ?: "")

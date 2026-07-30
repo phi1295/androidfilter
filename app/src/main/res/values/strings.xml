@@ -45,6 +45,10 @@
     <string name="logging_active_format">Recording to:\n%1$s</string>
     <string name="logging_no_streams_selected">Select at least one stream to record</string>
     <string name="logging_start_failed">Could not start logging. Make sure tracking is running (Start Tracking on the main screen).</string>
+    <string name="share_last_session">Share Last Session</string>
+    <string name="logging_no_session_to_share">No completed session to share yet. Stop logging first.</string>
+    <string name="logging_export_failed">Could not prepare the session for sharing.</string>
+    <string name="logging_share_chooser_title">Share logging session</string>
     <string name="stream_accelerometer">Accelerometer (raw, high rate)</string>
     <string name="stream_gyroscope">Gyroscope (raw, high rate)</string>
     <string name="stream_magnetometer">Magnetometer (uncalibrated, high rate)</string>

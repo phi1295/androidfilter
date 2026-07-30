@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Logging sessions themselves, so a share Uri could point at the raw
+         session directory if ever needed directly. -->
+    <external-files-path name="logs" path="logs/" />
+    <!-- Where LogArchiver writes the zipped session actually shared. -->
+    <cache-path name="log_exports" path="log_exports/" />
+</paths>

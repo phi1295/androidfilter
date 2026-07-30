@@ -649,6 +649,20 @@ adb shell ls /sdcard/Android/data/com.androidfilter.app/files/logs
 adb pull /sdcard/Android/data/com.androidfilter.app/files/logs/session_20260729_141530 .
 ```
 
+That directory is real but not *browsable*: `Android/data/<pkg>/files` is
+hidden from ordinary file manager apps under scoped storage (Android 11+),
+so a session can exist and still be impossible to find by tapping around a
+Files app. `LoggingActivity`'s "Share Last Session" button sidesteps this
+rather than requiring `adb`: it zips the most recently created session
+(`LogArchiver.kt`) and hands it to Android's share sheet as a `content://`
+Uri via a `FileProvider`, so it can go straight to email, Drive, or anywhere
+else without the user ever needing to locate the underlying files. The most
+recent session is found by scanning the logs directory rather than
+remembering it in memory, so it still works if the activity was recreated or
+the process died between recording and sharing. Disabled while a session is
+actively recording, since the "most recent" directory would otherwise be the
+one still being written.
+
 Logging never blocks the sensor thread, which would defeat the point of the
 whole native design: producers only format a row and append it to an
 in-memory buffer under a short-lived lock, and a dedicated writer thread
@@ -755,6 +769,7 @@ app/src/main/java/com/androidfilter/app/
   GnssStatusText.kt           formats GNSS acquisition status for the UI
   LoggingActivity.kt          stream selection + start/stop for CSV data logging
   LoggingPreferences.kt       persists the selected log streams
+  LogArchiver.kt              zips a session directory for the share-sheet button
   PositionUpdate.kt           Parcelable filter snapshot, shared across the AIDL boundary
 
 app/src/main/aidl/com/androidfilter/app/
