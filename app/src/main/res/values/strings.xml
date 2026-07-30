@@ -49,6 +49,9 @@
     <string name="logging_no_session_to_share">No completed session to share yet. Stop logging first.</string>
     <string name="logging_export_failed">Could not prepare the session for sharing.</string>
     <string name="logging_share_chooser_title">Share logging session</string>
+    <string name="logging_no_session_yet">No sessions recorded yet.</string>
+    <string name="logging_share_target_format">Share would send: %1$s\n(%2$d files, recorded %3$d min ago)</string>
+    <string name="logging_step_detector_empty">Warning: this session recorded ZERO step events. PDR and stride calibration were not running — check that the Physical Activity permission is granted.</string>
     <string name="stream_accelerometer">Accelerometer (raw, high rate)</string>
     <string name="stream_gyroscope">Gyroscope (raw, high rate)</string>
     <string name="stream_magnetometer">Magnetometer (uncalibrated, high rate)</string>

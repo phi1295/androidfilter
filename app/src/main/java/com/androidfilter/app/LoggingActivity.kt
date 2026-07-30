@@ -167,6 +167,15 @@ class LoggingActivity : AppCompatActivity() {
             return
         }
 
+        // A recorded-but-empty step stream means PDR and stride calibration
+        // never ran, which invalidates any conclusion drawn from the session
+        // about them. Say so at share time rather than letting it be
+        // discovered later during analysis.
+        val stepFile = files.firstOrNull { it.name == "step_detector.csv" }
+        if (stepFile != null && stepFile.readLines().size <= 1) {
+            Toast.makeText(this, R.string.logging_step_detector_empty, Toast.LENGTH_LONG).show()
+        }
+
         val exportsDir = File(cacheDir, "log_exports").apply { mkdirs() }
         val zipFile = File(exportsDir, "${session.name}.zip")
         try {
@@ -185,6 +194,21 @@ class LoggingActivity : AppCompatActivity() {
         startActivity(Intent.createChooser(sendIntent, getString(R.string.logging_share_chooser_title)))
     }
 
+    /**
+     * Names the session that "Share Last Session" would actually send, and
+     * how old it is. Without this the button silently shares whatever the
+     * newest directory happens to be -- which, if a new recording was never
+     * started, is the *previous* session. That has already caused a stale
+     * capture to be analyzed as though it were fresh, so the age is stated up
+     * front rather than left to be discovered by comparing checksums.
+     */
+    private fun shareTargetSummary(): String {
+        val session = mostRecentSessionDirectory() ?: return getString(R.string.logging_no_session_yet)
+        val files = session.listFiles { f -> f.isFile }?.size ?: 0
+        val ageMinutes = (System.currentTimeMillis() - session.lastModified()) / 60_000
+        return getString(R.string.logging_share_target_format, session.name, files, ageMinutes)
+    }
+
     private fun renderState() {
         val active = NativeEngine.nativeIsLoggingActive()
         toggleButton.setText(if (active) R.string.stop_logging else R.string.start_logging)
@@ -199,7 +223,7 @@ class LoggingActivity : AppCompatActivity() {
         statusText.text = if (active) {
             getString(R.string.logging_active_format, activeSessionDirectory?.absolutePath ?: "")
         } else {
-            getString(R.string.logging_idle)
+            getString(R.string.logging_idle) + "\n\n" + shareTargetSummary()
         }
     }
 }
