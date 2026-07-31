@@ -864,7 +864,7 @@ void testStrideCalibratorPinnedFitDoesNotCountAsCalibrated() {
     // than the particular ceiling value -- raising the ceiling once already
     // turned this into a pass by accident.
     walkRoute(calibrator, /*trueScale=*/5.0, /*legLengthMeters=*/50.0, /*legs=*/8);
-    expectNear(calibrator.scale(), androidfilter::StrideCalibrator::kMaxScale, 1e-9,
+    expectNear(calibrator.fittedScale(), androidfilter::StrideCalibrator::kMaxScale, 1e-9,
                "a fit past the ceiling is clamped to it");
     if (!calibrator.scalePinnedAtLimit()) {
         std::fprintf(stderr, "FAIL: a fit clamped to the ceiling did not report as pinned\n");
@@ -878,14 +878,54 @@ void testStrideCalibratorPinnedFitDoesNotCountAsCalibrated() {
     }
 }
 
-void testStrideCalibratorStillAppliesAPinnedScale() {
-    // Not calibrated is not the same as not useful. A fit asking for more
-    // than the ceiling is better served by the ceiling than by 1.0; what it
-    // loses is the right to claim confidence, not the estimate itself.
+void testStrideCalibratorDoesNotApplyAPinnedScale() {
+    // A fit that wants a stride outside every plausible human value is not a
+    // slightly-clipped truth, it is evidence the input was wrong. Applying
+    // the clamped value anyway cost 119 m over one GPS gap in the field: a
+    // scale driven to 3.0 by non-walking segments put the step length at
+    // 2.49 m against a stride the same walk measured at 0.77.
     androidfilter::StrideCalibrator calibrator;
     walkRoute(calibrator, /*trueScale=*/5.0, /*legLengthMeters=*/50.0, /*legs=*/8);
-    if (calibrator.scale() <= 1.0) {
-        std::fprintf(stderr, "FAIL: a pinned fit fell back to the unfitted scale\n");
+    expectNear(calibrator.scale(), 1.0, 1e-9,
+               "a pinned fit falls back to the population default");
+}
+
+void testStrideCalibratorRejectsSegmentsThatWereDrivenNotWalked() {
+    // The mechanism that pinned it: nothing checked that a segment was
+    // *walked*. A vehicle satisfies every other condition -- ample
+    // displacement, good fix accuracy, a non-zero swing from the handful of
+    // steps the detector fires on road vibration -- and its enormous
+    // distance-per-step drives the fit straight to the ceiling.
+    androidfilter::StrideCalibrator calibrator;
+    const double fixInterval = 14.0; // ~50 km/h at 1 Hz
+    double north = 0.0;
+    for (int i = 0; i < 200; ++i) {
+        north += fixInterval;
+        // One spurious step every ten fixes: 140 m per step.
+        if (i % 10 == 0) calibrator.addStepSwing(2.0);
+        calibrator.onFix(0.0, north, /*horizontalAccuracyMeters=*/6.0,
+                         /*haveBearing=*/true, 0.0);
+    }
+    expectNear(calibrator.totalDistanceMeters(), 0.0, 1e-9,
+               "no driven segment is accepted as stride evidence");
+    expectNear(calibrator.scale(), 1.0, 1e-9, "a drive leaves the stride untouched");
+    if (calibrator.calibrated()) {
+        std::fprintf(stderr, "FAIL: a car journey produced a 'calibrated' stride\n");
+        ++gFailures;
+    }
+}
+
+void testStrideCalibratorStillAcceptsAnUnusualButHumanStride() {
+    // The bound is a check on the mode of travel, not on the stride being
+    // fitted -- squeezing it would discard the unusual gaits this exists to
+    // learn. A 1.35 m stride is a tall walker striding out, and must survive.
+    androidfilter::StrideCalibrator calibrator;
+    walkRouteWithCarry(calibrator, /*trueScale=*/1.35 / androidfilter::StrideCalibrator::kStepLengthConstant,
+                       50.0, 8, 1.0);
+    if (!calibrator.calibrated()) {
+        std::fprintf(stderr,
+            "FAIL: a long but entirely human stride was rejected as implausible "
+            "(accepted %.0f m)\n", calibrator.totalDistanceMeters());
         ++gFailures;
     }
 }
@@ -1894,7 +1934,9 @@ int main() {
     testStrideCalibratorStillClosesASegmentOnARealTurn();
     testStrideCalibratorRecoversScaleOnARouteWithCorners();
     testStrideCalibratorPinnedFitDoesNotCountAsCalibrated();
-    testStrideCalibratorStillAppliesAPinnedScale();
+    testStrideCalibratorDoesNotApplyAPinnedScale();
+    testStrideCalibratorRejectsSegmentsThatWereDrivenNotWalked();
+    testStrideCalibratorStillAcceptsAnUnusualButHumanStride();
     testStrideCalibratorDetectsAChangeOfCarryPosition();
     testStrideCalibratorToleratesOrdinaryStepToStepVariation();
     testStrideCalibratorRefitsInTheNewCarryPosition();

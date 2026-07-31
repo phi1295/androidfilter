@@ -309,6 +309,41 @@ same time, since the old value was partly compensating for the understated
 re-derive it from logged innovations now that there is a correct covariance
 to fit against.
 
+### A stride fit will happily learn from a car
+
+Nothing in `StrideCalibrator` checked that a segment was *walked*. A segment
+qualified on displacement, fix accuracy and a non-zero swing -- all of which a
+car journey satisfies, since the step detector fires occasionally on road
+vibration. The resulting `gpsDistance / pdrDistance` ratio is enormous and
+runs the fit straight to the ceiling.
+
+Observed in the field: the filter ran for a few hours, including a 17 km
+drive, and a walk then began with the scale **pinned at 3.0**. That puts the
+Weinberg step length at 2.49 m against a stride the same walk measures at
+0.77 m -- 3.2x too long. Across a 133 s GPS gap PDR reported a 326 m path for
+156 m of real walking and ended 119 m out. Both of the symptoms reported --
+"position was off at the beginning of the walk" and "it seemed uncalibrated"
+-- are that one number: pinned also means `calibrated()` is false, so the UI
+said so.
+
+Two changes:
+
+- **A segment is rejected unless its distance-per-step is humanly
+  plausible** (`kMinPlausibleMetresPerStep`..`kMaxPlausibleMetresPerStep`). A
+  vehicle covers tens of metres per step; a walker well under two. The bounds
+  are deliberately generous, because this is a check on the mode of travel,
+  not on the stride being fitted -- squeezing them would discard the unusual
+  gaits the calibration exists to learn.
+- **A pinned fit is no longer applied**: `scale()` returns the population
+  default while pinned. An earlier version returned the clamped value,
+  reasoning that a fit wanting more than the ceiling is better served by the
+  ceiling than by 1.0. That holds only if the fit is honest and merely
+  clipped. When it is pinned because the input was not walking, the clamped
+  value is 3x wrong and the population average is far safer.
+
+Replaying the same session with both changes: peak error 120.8 m -> 82.1 m,
+and the fitted stride lands at 1.21-1.53 instead of 2.1-3.0.
+
 ### Calibration was measuring GPS noise as turns
 
 Turn-bounded segmentation is what lets the stride be fitted without asking

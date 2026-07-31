@@ -29,7 +29,7 @@
     <string name="map_coordinate_format">%1$.6f, %2$.6f  (±%3$.1f m)</string>
     <string name="map_recenter">Recenter</string>
     <string name="stride_calibrated_format">stride: calibrated (x%1$.2f)</string>
-    <string name="stride_pinned_format">stride: model does not fit this carry (clamped at x%1$.2f) — PDR yields to GPS</string>
+    <string name="stride_pinned">stride: fit is out of range — using the population average, PDR yields to GPS</string>
     <string name="stride_uncalibrated">stride: learning — keep walking with GPS on (any route)</string>
     <string name="gnss_provider_disabled">GPS is turned off in system settings</string>
     <string name="gnss_satellites_format">sats: %1$d/%2$d used</string>

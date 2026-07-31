@@ -380,11 +380,12 @@ class MainActivity : AppCompatActivity() {
         return when {
             calibration[1] != 0.0 -> getString(R.string.stride_calibrated_format, calibration[0])
             // Distinct from "still learning": more walking will not fix this
-            // one. The fit wants a scale past the clamp, which means the
-            // step-length model does not describe how the phone is being
-            // carried -- worth saying, because the remedy is to carry it
-            // differently, not to walk further.
-            calibration[2] != 0.0 -> getString(R.string.stride_pinned_format, calibration[0])
+            // one. The fit wants a scale outside every plausible human
+            // stride, which means the evidence behind it was not walking --
+            // most often a stretch of driving folded into the fit. The
+            // clamped value is not applied either, so this deliberately
+            // quotes no number.
+            calibration[2] != 0.0 -> getString(R.string.stride_pinned)
             else -> getString(R.string.stride_uncalibrated)
         }
     }

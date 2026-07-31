@@ -10,6 +10,7 @@ namespace androidfilter {
 void StrideCalibrator::addStepSwing(double swingFactor) {
     if (swingFactor <= 0.0) return;
     segmentRawSwing_ += swingFactor;
+    ++segmentSteps_;
 
     // Running mean of the per-step swing, the fingerprint of how the phone is
     // currently being carried. Averaged over steps rather than seconds so the
@@ -64,6 +65,7 @@ void StrideCalibrator::startSegment(double east, double north, bool haveBearing)
     haveSegment_ = true;
     haveSegmentBearing_ = haveBearing;
     segmentRawSwing_ = 0.0;
+    segmentSteps_ = 0;
 }
 
 bool StrideCalibrator::onFix(double east, double north, double horizontalAccuracyMeters,
@@ -101,9 +103,16 @@ bool StrideCalibrator::onFix(double east, double north, double horizontalAccurac
     if (!turned && !capped) return false;
 
     double pdrDistance = segmentRawSwing_ * kStepLengthConstant;
+    // Metres per step over the segment: the check that it was walked at all,
+    // rather than driven. See kMaxPlausibleMetresPerStep.
+    double metresPerStep = segmentSteps_ > 0
+                               ? segmentDistance / static_cast<double>(segmentSteps_)
+                               : kMaxPlausibleMetresPerStep + 1.0;
     bool accepted = segmentDistance >= kMinSegmentDistanceMeters &&
                     horizontalAccuracyMeters < kMaxHorizontalAccuracyMeters &&
-                    pdrDistance > 1e-6;
+                    pdrDistance > 1e-6 &&
+                    metresPerStep >= kMinPlausibleMetresPerStep &&
+                    metresPerStep <= kMaxPlausibleMetresPerStep;
 
     if (accepted) {
         sumPdrTimesGps_ += pdrDistance * segmentDistance;
