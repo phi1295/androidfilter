@@ -7,7 +7,30 @@
 namespace androidfilter {
 
 void DeviceHeadingOffset::observe(double deviceYawRad, double courseRad) {
+    // Mid-turn observations pair an averaged course with an instantaneous
+    // yaw and describe the turn rather than the carry angle -- see
+    // kMaxCourseChangeForObservationRad.
+    bool turning = havePreviousCourse_ &&
+                   std::fabs(wrapAngleToPi(courseRad - previousCourseRad_)) >
+                       kMaxCourseChangeForObservationRad;
+    previousCourseRad_ = courseRad;
+    havePreviousCourse_ = true;
+
     double observed = wrapAngleToPi(deviceYawRad - courseRad);
+
+    if (turning) {
+        // Not learned from, but still watched: a disagreement no turn rate
+        // can explain means the carry angle changed, and waiting for the turn
+        // to finish before noticing is exactly the window in which a wrong
+        // heading is applied. See kDiscreditingDisagreementRad.
+        if (observations_ > 0) {
+            double residual = std::fabs(wrapAngleToPi(observed - offsetRad_));
+            if (residual > kDiscreditingDisagreementRad && residual > spreadRad_) {
+                spreadRad_ = residual;
+            }
+        }
+        return;
+    }
 
     if (observations_ == 0) {
         offsetRad_ = observed;
@@ -24,10 +47,16 @@ void DeviceHeadingOffset::observe(double deviceYawRad, double courseRad) {
     double error = wrapAngleToPi(observed - offsetRad_);
     double alpha = 1.0 - std::exp(-1.0 / kOffsetTimeConstantObservations);
     offsetRad_ = wrapAngleToPi(offsetRad_ + alpha * error);
-    // Tracked on the same schedule as the offset so the two describe the same
-    // stretch of walking. This is what tells a caller whether the phone is
-    // being held steadily enough for one offset to mean anything.
-    spreadRad_ += alpha * (std::fabs(error) - spreadRad_);
+    // Fast attack, slow decay: a single disagreeing observation raises this
+    // at once, while it only settles back over kOffsetTimeConstantObservations
+    // of agreement. Averaging both directions equally makes the confidence
+    // signal lag the corruption it exists to detect -- see spreadRad().
+    double absError = std::fabs(error);
+    if (absError > spreadRad_) {
+        spreadRad_ = absError;
+    } else {
+        spreadRad_ += alpha * (absError - spreadRad_);
+    }
 
     if (observations_ < kMinObservations) ++observations_;
 }
@@ -44,6 +73,8 @@ void DeviceHeadingOffset::reset() {
     offsetRad_ = 0.0;
     spreadRad_ = 0.0;
     observations_ = 0;
+    havePreviousCourse_ = false;
+    previousCourseRad_ = 0.0;
 }
 
 } // namespace androidfilter

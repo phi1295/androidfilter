@@ -1649,6 +1649,95 @@ void testDeviceHeadingOffsetFollowsAChangeOfGrip() {
     expectAngleNear(offset.offsetRad(), 1.0, 0.1, "follows a change of grip");
 }
 
+void testDeviceHeadingOffsetIgnoresObservationsTakenMidTurn() {
+    // A GPS course is an average over the preceding second; the device yaw is
+    // instantaneous. Mid-turn the two describe different moments, so their
+    // difference is mostly the turn rather than the carry angle. Learning
+    // from it corrupts the offset exactly when the walker changes direction.
+    androidfilter::DeviceHeadingOffset offset;
+    const double carry = 0.3;
+    for (int i = 0; i < 60; ++i) offset.observe(1.0 + carry, 1.0);
+    double before = offset.offsetRad();
+    // Turn hard: 40 degrees of course change per fix, with the yaw lagging as
+    // it does in practice.
+    double course = 1.0;
+    for (int i = 0; i < 20; ++i) {
+        course += 0.7;
+        offset.observe(androidfilter::wrapAngleToPi(course - 0.7 + carry),
+                       androidfilter::wrapAngleToPi(course));
+    }
+    expectAngleNear(offset.offsetRad(), before, 0.02,
+                    "a turn leaves the learned carry angle untouched");
+}
+
+void testDeviceHeadingOffsetLosesConfidenceImmediatelyOnADisagreement() {
+    // The failure this exists to prevent. With a symmetric average, the
+    // applied heading on a logged walk reached 159 degrees of error while the
+    // spread still read 31 and confident() still said yes; the limit was not
+    // crossed until nine seconds later. One disagreeing observation must be
+    // enough.
+    androidfilter::DeviceHeadingOffset offset;
+    for (int i = 0; i < 60; ++i) offset.observe(1.3, 1.0);
+    if (!offset.confident()) {
+        std::fprintf(stderr, "FAIL: setup did not reach confidence\n");
+        ++gFailures;
+        return;
+    }
+    // Phone flipped end for end while walking the same way.
+    offset.observe(androidfilter::wrapAngleToPi(1.3 + M_PI), 1.0);
+    if (offset.confident()) {
+        std::fprintf(stderr,
+            "FAIL: still confident after a 180-degree disagreement (spread %.0f deg) -- this is "
+            "the state that reports the walker heading the opposite way\n",
+            offset.spreadRad() * 180.0 / M_PI);
+        ++gFailures;
+    }
+}
+
+void testDeviceHeadingOffsetNoticesAGripChangeDuringATurn() {
+    // Skipping mid-turn observations protects the offset, but it must not
+    // blind the confidence check: a walker who changes grip *while* turning
+    // does both at once, and waiting for the turn to end is the window in
+    // which a wrong heading gets applied.
+    androidfilter::DeviceHeadingOffset offset;
+    for (int i = 0; i < 60; ++i) offset.observe(1.0 + 0.3, 1.0);
+    double course = 1.0;
+    for (int i = 0; i < 5; ++i) {
+        course += 0.7; // turning hard, so these are not learned from
+        // ...and the phone has been turned right around in the hand.
+        offset.observe(androidfilter::wrapAngleToPi(course + 0.3 + M_PI),
+                       androidfilter::wrapAngleToPi(course));
+    }
+    if (offset.confident()) {
+        std::fprintf(stderr,
+            "FAIL: a grip reversal during a turn went unnoticed (spread %.0f deg)\n",
+            offset.spreadRad() * 180.0 / M_PI);
+        ++gFailures;
+    }
+}
+
+void testDeviceHeadingOffsetSurvivesAnOrdinaryCorner() {
+    // The other side: turning a corner is normal walking, and must not cost
+    // the compass heading. Only a disagreement no turn rate can explain
+    // should discredit it.
+    androidfilter::DeviceHeadingOffset offset;
+    const double carry = 0.3;
+    for (int i = 0; i < 60; ++i) offset.observe(1.0 + carry, 1.0);
+    double course = 1.0;
+    for (int i = 0; i < 4; ++i) { // a 90-degree corner over four fixes
+        course += M_PI / 8.0;
+        offset.observe(androidfilter::wrapAngleToPi(course + carry), androidfilter::wrapAngleToPi(course));
+    }
+    for (int i = 0; i < 15; ++i) offset.observe(androidfilter::wrapAngleToPi(course + carry),
+                                                androidfilter::wrapAngleToPi(course));
+    if (!offset.confident()) {
+        std::fprintf(stderr,
+            "FAIL: an ordinary corner cost the compass heading (spread %.0f deg)\n",
+            offset.spreadRad() * 180.0 / M_PI);
+        ++gFailures;
+    }
+}
+
 void testDeviceHeadingOffsetResetClearsEverything() {
     androidfilter::DeviceHeadingOffset offset;
     for (int i = 0; i < 60; ++i) offset.observe(1.3, 1.0);
@@ -1962,6 +2051,10 @@ int main() {
     testDeviceHeadingOffsetDeclinesUntilItHasEnoughObservations();
     testDeviceHeadingOffsetDeclinesWhenThePhoneIsHandledFreely();
     testDeviceHeadingOffsetFollowsAChangeOfGrip();
+    testDeviceHeadingOffsetIgnoresObservationsTakenMidTurn();
+    testDeviceHeadingOffsetLosesConfidenceImmediatelyOnADisagreement();
+    testDeviceHeadingOffsetNoticesAGripChangeDuringATurn();
+    testDeviceHeadingOffsetSurvivesAnOrdinaryCorner();
     testDeviceHeadingOffsetResetClearsEverything();
     testStepDetectorCountsSyntheticWalkingSteps();
     testStepDetectorCountIsIndependentOfSampleRate();

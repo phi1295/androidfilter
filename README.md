@@ -441,6 +441,49 @@ closes it is changing one of those inputs: fixing the phone's position
 heading become stable, or a foot-mounted IMU where per-step ZUPT brings
 drift to 1-2% of distance travelled, or map matching, or vision.
 
+### The confidence check has to be faster than the failure
+
+A logged walk ended with the reported position heading the opposite way down
+the street. Replaying `DeviceHeadingOffset` over that session shows the state
+exactly:
+
+| t | GPS course | device yaw | applied heading | error | spread | confident |
+|---|---|---|---|---|---|---|
+| 477 | 244 deg | -28 deg | -30 deg | 86 deg | 20 deg | yes |
+| 484 | 2 deg | -148 deg | -157 deg | **-159 deg** | 31 deg | **yes** |
+| 485 | 26 deg | -152 deg | -153 deg | **-180 deg** | 37 deg | **yes** |
+| 494 | 44 deg | -139 deg | — | — | 46 deg | no |
+
+The applied heading was 180 degrees wrong while the confidence signal still
+read 37 and still said yes. The spread was a symmetric exponential average
+with a 20-observation time constant, so it *lagged the corruption it existed
+to detect* -- the limit was not crossed until nine seconds and several fixes
+after the heading had already reversed. Worse, the last GPS fix landed at
+496 s, so the bad offset was then frozen for the whole 82-second tail.
+
+Two changes:
+
+- **Observations taken mid-turn are not learned from**
+  (`kMaxCourseChangeForObservationRad`). A GPS course is an average over the
+  preceding second while the device yaw is instantaneous; mid-turn their
+  difference is mostly the turn, not the carry angle. A turn does not change
+  how the phone is held, so there is nothing to learn during one -- skipping
+  simply holds the offset fitted on the straight before it.
+- **The spread rises immediately and decays slowly.** One disagreeing
+  observation disqualifies the offset at once; it takes twenty agreeing ones
+  to earn it back. Being briefly over-cautious costs a fallback to the gait
+  heading. Being briefly over-confident sent the walker the wrong way.
+
+A mid-turn disagreement larger than any turn rate could explain
+(`kDiscreditingDisagreementRad`, 90 degrees) still discredits the offset even
+though it is not learned from, so a grip change *during* a turn cannot hide
+in the skipped window.
+
+Replayed on that session, the estimator now disqualifies itself at t=478
+instead of t=494, and the worst heading it applies while claiming confidence
+falls from 180 degrees to 89. The learned offset ends at +4 degrees rather
+than having been dragged around by the turn.
+
 ### The compass was already there; it was the misalignment that was missing
 
 Android's `TYPE_ROTATION_VECTOR` is a 9-axis fusion including the
