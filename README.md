@@ -405,6 +405,45 @@ The check now uses the unscaled Weinberg length, so it still catches a swing
 too large to be a footfall but cannot be dragged around by the calibration it
 exists to protect.
 
+### Replaying four logged walks against the current filter
+
+`tests/replay_session.cpp` drives the same filter classes over the recorded
+CSVs, so every fix in this section is measured against real walking rather
+than a signal I invented. "As recorded" is what the device reported live at
+the time; "replayed" is the same sensor stream through the filter as it
+stands now.
+
+Position error against GPS over the whole session, in metres:
+
+| session | as recorded (med / p90 / max) | replayed (med / p90 / max) |
+|---|---|---|
+| 30 Jul 15:46 | 1.0 / 3.2 / 9.0 | 0.4 / 1.7 / 4.0 |
+| 30 Jul 16:07 | 1.0 / 3.3 / 69.0 | 0.4 / 1.1 / 19.3 |
+| 31 Jul 10:25 | 0.6 / 2.5 / 120.8 | 0.5 / 2.3 / 80.4 |
+| 31 Jul 12:10 | 0.4 / 1.3 / 18.3 | 0.4 / 1.3 / 15.3 |
+
+The max column is the one that matters: it is the moment of largest error,
+which in every case is the end of a GPS-free stretch. Measured there
+directly -- drift accumulated when the first fix after the gap arrives:
+
+| session | gap | steps | as recorded | replayed | change |
+|---|---|---|---|---|---|
+| 30 Jul 16:07 | 154 s | 203 | 69.0 m | 24.7 m | **-64%** |
+| 31 Jul 10:25 | 133 s | 202 | 120.1 m | 80.1 m | **-33%** |
+| 31 Jul 12:10 | 116 s | 184 | 28.8 m | 24.1 m | **-17%** |
+
+Median error is essentially unchanged, which is expected -- with GPS present
+the filter was already tracking to under a metre and there was nothing to
+win. Every improvement is in the tail.
+
+Two caveats worth stating. First, the replay orchestration *mirrors*
+`SensorEngine` rather than sharing code with it (that loop is bound to the
+NDK sensor queue and will not link on a desktop), so these are results about
+the filter, not proof about the shipped app. Second, 80 m of drift over a
+133-second gap is still 80 m. The changes moved the failure from
+catastrophic to merely bad; the section below explains why that ceiling is
+where it is.
+
 ### What a GPS-free stretch actually costs, measured
 
 The last 75 s of a logged walk had no GPS. In it: 92 steps, so roughly 69 m
@@ -469,20 +508,39 @@ Two changes:
   difference is mostly the turn, not the carry angle. A turn does not change
   how the phone is held, so there is nothing to learn during one -- skipping
   simply holds the offset fitted on the straight before it.
-- **The spread rises immediately and decays slowly.** One disagreeing
-  observation disqualifies the offset at once; it takes twenty agreeing ones
-  to earn it back. Being briefly over-cautious costs a fallback to the gait
-  heading. Being briefly over-confident sent the walker the wrong way.
+- **A cluster of large residuals restarts the offset**
+  (`kDisagreementWindow`, `kDisagreementsToDiscredit`). Four observations in
+  the last five disagreeing by more than 90 degrees is not something ordinary
+  carrying produces; it is the carry angle having changed. The offset then
+  restarts from the observation that proved it wrong and declines to be acted
+  on until it has warmed up again.
 
-A mid-turn disagreement larger than any turn rate could explain
-(`kDiscreditingDisagreementRad`, 90 degrees) still discredits the offset even
-though it is not learned from, so a grip change *during* a turn cannot hide
-in the skipped window.
+Counting runs across mid-turn observations too, since those are exactly when
+a walker is likely to shift their grip -- so a grip change *during* a turn
+cannot hide in the skipped window.
 
-Replayed on that session, the estimator now disqualifies itself at t=478
-instead of t=494, and the worst heading it applies while claiming confidence
-falls from 180 degrees to 89. The learned offset ends at +4 degrees rather
-than having been dragged around by the turn.
+**The first attempt at this was worse than the bug.** Making the spread a
+fast-attack envelope -- one disagreeing observation disqualifies the offset
+at once, twenty agreeing ones to earn it back -- looked right and was not.
+Ordinary carrying produces a wide residual distribution: measured across the
+four logged walks the median residual is 8-17 degrees but the 90th percentile
+reaches 55-97, so the envelope fired constantly on routine scatter. It cut
+the offset's availability to 38-57% of fixes and made two sessions' GPS-gap
+drift dramatically worse than leaving the offset alone entirely (+181% and
++26%). "Detect it sooner" was the right instinct pointed at the wrong signal:
+scatter and reversal are different things and need different tests.
+
+Separating them, availability is 88-95% across the four sessions and the
+held-out heading error improves on three of them. On the session that
+reversed, the estimator disqualifies itself at t=494 with the offset restarted
+on the new grip, and the held-out error over the session falls from a median
+of 12.7 degrees and p90 of 60 to 10.0 and 32.
+
+The honest cost: four fixes is roughly four seconds, and on that session two
+headings around 170 degrees wrong are still applied inside the window before
+the cluster completes. A shorter window catches them but starts firing on
+noise -- swept at three-in-five and two-in-three, both cost more heading
+accuracy across the other sessions than the earlier detection bought back.
 
 ### The compass was already there; it was the misalignment that was missing
 

@@ -18,19 +18,33 @@ void DeviceHeadingOffset::observe(double deviceYawRad, double courseRad) {
 
     double observed = wrapAngleToPi(deviceYawRad - courseRad);
 
-    if (turning) {
-        // Not learned from, but still watched: a disagreement no turn rate
-        // can explain means the carry angle changed, and waiting for the turn
-        // to finish before noticing is exactly the window in which a wrong
-        // heading is applied. See kDiscreditingDisagreementRad.
-        if (observations_ > 0) {
-            double residual = std::fabs(wrapAngleToPi(observed - offsetRad_));
-            if (residual > kDiscreditingDisagreementRad && residual > spreadRad_) {
-                spreadRad_ = residual;
-            }
+    // Watched whether or not it is learned from: a cluster of large residuals
+    // means the carry angle changed, and a walker shifting their grip while
+    // turning would otherwise hide in the skipped window.
+    if (observations_ > 0) {
+        double residual = std::fabs(wrapAngleToPi(observed - offsetRad_));
+        recentDisagreements_ = (recentDisagreements_ << 1) |
+                               (residual > kDiscreditingDisagreementRad ? 1u : 0u);
+        recentDisagreements_ &= (1u << kDisagreementWindow) - 1u;
+        int disagreements = 0;
+        for (unsigned bits = recentDisagreements_; bits != 0; bits >>= 1) {
+            disagreements += static_cast<int>(bits & 1u);
         }
-        return;
+        if (disagreements >= kDisagreementsToDiscredit) {
+            // The old offset described a grip the walker no longer has, so
+            // easing towards the new one would spend the next twenty
+            // observations averaging two unrelated angles. Restart from the
+            // observation that proved it wrong instead, and go back to
+            // declining until the fresh estimate has earned its confidence.
+            offsetRad_ = observed;
+            spreadRad_ = 0.0;
+            observations_ = 1;
+            recentDisagreements_ = 0;
+            return;
+        }
     }
+
+    if (turning) return;
 
     if (observations_ == 0) {
         offsetRad_ = observed;
@@ -47,16 +61,10 @@ void DeviceHeadingOffset::observe(double deviceYawRad, double courseRad) {
     double error = wrapAngleToPi(observed - offsetRad_);
     double alpha = 1.0 - std::exp(-1.0 / kOffsetTimeConstantObservations);
     offsetRad_ = wrapAngleToPi(offsetRad_ + alpha * error);
-    // Fast attack, slow decay: a single disagreeing observation raises this
-    // at once, while it only settles back over kOffsetTimeConstantObservations
-    // of agreement. Averaging both directions equally makes the confidence
-    // signal lag the corruption it exists to detect -- see spreadRad().
-    double absError = std::fabs(error);
-    if (absError > spreadRad_) {
-        spreadRad_ = absError;
-    } else {
-        spreadRad_ += alpha * (absError - spreadRad_);
-    }
+    // Tracked on the same schedule as the offset so the two describe the same
+    // stretch of walking -- see spreadRad() for why this stays a smooth
+    // average rather than a fast-attack envelope.
+    spreadRad_ += alpha * (std::fabs(error) - spreadRad_);
 
     if (observations_ < kMinObservations) ++observations_;
 }
@@ -75,6 +83,7 @@ void DeviceHeadingOffset::reset() {
     observations_ = 0;
     havePreviousCourse_ = false;
     previousCourseRad_ = 0.0;
+    recentDisagreements_ = 0;
 }
 
 } // namespace androidfilter

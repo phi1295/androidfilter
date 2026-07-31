@@ -1670,12 +1670,11 @@ void testDeviceHeadingOffsetIgnoresObservationsTakenMidTurn() {
                     "a turn leaves the learned carry angle untouched");
 }
 
-void testDeviceHeadingOffsetLosesConfidenceImmediatelyOnADisagreement() {
-    // The failure this exists to prevent. With a symmetric average, the
+void testDeviceHeadingOffsetLosesConfidenceOnAClusterOfDisagreements() {
+    // The failure this exists to prevent. With a symmetric average alone, the
     // applied heading on a logged walk reached 159 degrees of error while the
     // spread still read 31 and confident() still said yes; the limit was not
-    // crossed until nine seconds later. One disagreeing observation must be
-    // enough.
+    // crossed until nine seconds later.
     androidfilter::DeviceHeadingOffset offset;
     for (int i = 0; i < 60; ++i) offset.observe(1.3, 1.0);
     if (!offset.confident()) {
@@ -1684,14 +1683,66 @@ void testDeviceHeadingOffsetLosesConfidenceImmediatelyOnADisagreement() {
         return;
     }
     // Phone flipped end for end while walking the same way.
-    offset.observe(androidfilter::wrapAngleToPi(1.3 + M_PI), 1.0);
+    for (int i = 0; i < androidfilter::DeviceHeadingOffset::kDisagreementsToDiscredit; ++i) {
+        offset.observe(androidfilter::wrapAngleToPi(1.3 + M_PI), 1.0);
+    }
     if (offset.confident()) {
         std::fprintf(stderr,
-            "FAIL: still confident after a 180-degree disagreement (spread %.0f deg) -- this is "
-            "the state that reports the walker heading the opposite way\n",
+            "FAIL: still confident after %d 180-degree disagreements (spread %.0f deg) -- this "
+            "is the state that reports the walker heading the opposite way\n",
+            androidfilter::DeviceHeadingOffset::kDisagreementsToDiscredit,
             offset.spreadRad() * 180.0 / M_PI);
         ++gFailures;
     }
+}
+
+void testDeviceHeadingOffsetRelearnsFromTheNewGripRatherThanAveragingAcrossIt() {
+    // Losing confidence is only half the job. Easing the old offset towards
+    // the new grip would spend kOffsetTimeConstantObservations averaging two
+    // unrelated angles, so the heading stays wrong for twenty seconds of
+    // walking after the change -- longer than most of the GPS gaps it is
+    // meant to cover. Restarting from the observation that proved the old
+    // offset wrong makes the recovery as short as the warm-up.
+    androidfilter::DeviceHeadingOffset offset;
+    for (int i = 0; i < 60; ++i) offset.observe(1.3, 1.0);
+    const double newCarry = androidfilter::wrapAngleToPi(0.3 + M_PI);
+    for (int i = 0; i < androidfilter::DeviceHeadingOffset::kMinObservations + 4; ++i) {
+        offset.observe(androidfilter::wrapAngleToPi(1.0 + newCarry), 1.0);
+    }
+    expectAngleNear(offset.offsetRad(), newCarry, 0.05,
+                    "relearns the new carry angle rather than averaging across the change");
+    if (!offset.confident()) {
+        std::fprintf(stderr,
+            "FAIL: still declining %d observations after a settled re-grip\n",
+            androidfilter::DeviceHeadingOffset::kMinObservations + 4);
+        ++gFailures;
+    }
+}
+
+void testDeviceHeadingOffsetToleratesAnIsolatedBadCourse() {
+    // The other side of the cluster rule. A single wild GPS course is
+    // ordinary -- the measured 90th-percentile residual across four logged
+    // walks is 55 to 97 degrees -- and disqualifying the offset on one cost
+    // more accuracy than the reversal detection bought back: tried that way,
+    // two of the four sessions' GPS-gap drift got dramatically worse.
+    androidfilter::DeviceHeadingOffset offset;
+    for (int i = 0; i < 60; ++i) offset.observe(1.3, 1.0);
+    for (int i = 0; i < 20; ++i) {
+        // One nonsense course, then ordinary walking, repeatedly.
+        offset.observe(androidfilter::wrapAngleToPi(1.3 + M_PI), 1.0);
+        for (int j = 0; j < 9; ++j) offset.observe(1.3, 1.0);
+        if (!offset.confident()) {
+            std::fprintf(stderr,
+                "FAIL: an isolated bad course cost the carry offset its confidence "
+                "(round %d, spread %.0f deg)\n", i, offset.spreadRad() * 180.0 / M_PI);
+            ++gFailures;
+            return;
+        }
+    }
+    // A tenth of the observations at 180 degrees does bias an exponential
+    // mean -- by about 14 degrees here -- but it must not walk it away.
+    expectAngleNear(offset.offsetRad(), 0.3, 0.35,
+                    "an isolated bad course does not walk the carry offset away");
 }
 
 void testDeviceHeadingOffsetNoticesAGripChangeDuringATurn() {
@@ -2052,7 +2103,9 @@ int main() {
     testDeviceHeadingOffsetDeclinesWhenThePhoneIsHandledFreely();
     testDeviceHeadingOffsetFollowsAChangeOfGrip();
     testDeviceHeadingOffsetIgnoresObservationsTakenMidTurn();
-    testDeviceHeadingOffsetLosesConfidenceImmediatelyOnADisagreement();
+    testDeviceHeadingOffsetLosesConfidenceOnAClusterOfDisagreements();
+    testDeviceHeadingOffsetRelearnsFromTheNewGripRatherThanAveragingAcrossIt();
+    testDeviceHeadingOffsetToleratesAnIsolatedBadCourse();
     testDeviceHeadingOffsetNoticesAGripChangeDuringATurn();
     testDeviceHeadingOffsetSurvivesAnOrdinaryCorner();
     testDeviceHeadingOffsetResetClearsEverything();

@@ -35,6 +35,14 @@ namespace androidfilter {
 // nothing available to notice, which is what the p90 above is made of. The
 // spread is therefore tracked alongside the offset so callers can size their
 // confidence rather than assume it.
+//
+// While GPS *is* present a re-grip is detectable, and detecting it matters
+// because the wrong offset would otherwise be carried into the next gap. Two
+// separate signals do two separate jobs: the spread measures how steadily the
+// phone is being carried, and a cluster of large residuals says the carry
+// angle has changed outright -- at which point the offset restarts from the
+// new observations rather than averaging across the change. See spreadRad()
+// and kDisagreementWindow for why neither can do the other's job.
 class DeviceHeadingOffset {
 public:
     // Feeds a GPS course observation. `deviceYawRad` and `courseRad` are both
@@ -58,18 +66,18 @@ public:
     // The learned offset (device yaw minus travel heading), radians.
     double offsetRad() const { return offsetRad_; }
 
-    // Running absolute deviation of observations about the offset, radians --
-    // how steadily this phone is being carried. Feeds the uncertainty a
-    // caller should attach to headingRad().
+    // Running mean absolute deviation of observations about the offset,
+    // radians -- how steadily this phone is being carried. Feeds the
+    // uncertainty a caller should attach to headingRad().
     //
-    // Rises immediately on a single disagreeing observation and decays
-    // slowly. A symmetric average lags the failure it is meant to catch: on a
-    // logged walk the applied heading reached 159 degrees of error while this
-    // still read 31 degrees and confident() still said yes, and the limit was
-    // not crossed until nine seconds and several fixes later. Being briefly
-    // over-cautious costs a fallback to the gait heading; being briefly
-    // over-confident sent the reported position the opposite way down the
-    // street.
+    // Deliberately a smooth average, not a fast-attack envelope. Ordinary
+    // carrying produces a wide residual distribution -- measured across four
+    // logged walks the median is 8-17 degrees but the 90th percentile reaches
+    // 55-97 -- so raising this to any residual that exceeds it disqualifies
+    // the offset on routine scatter. Tried that way it cut the offset's
+    // availability to 38-57% of fixes and made two sessions' gap drift far
+    // worse than leaving it alone. Detecting a *re-grip* is a separate job;
+    // see kDisagreementWindow.
     double spreadRad() const { return spreadRad_; }
 
     void reset();
@@ -104,17 +112,29 @@ public:
     // shows.
     static constexpr double kMaxCourseChangeForObservationRad = 0.26; // ~15 degrees
 
-    // Disagreement large enough to discredit the offset even when the
-    // observation was too turn-y to learn from.
-    //
-    // Skipping mid-turn observations entirely protects the offset, but it
-    // also blinds the confidence check for as long as the turn lasts -- and a
-    // walker who changes grip while turning does both at once. The course/yaw
-    // timing mismatch a turn produces is bounded by the turn itself: a second
-    // of course lag at even a brisk 60 deg/s accounts for about 60 degrees.
-    // Beyond 90 there is no turn rate that explains it, so the carry angle
-    // must have changed, and the offset is no longer describing anything.
+    // A residual this large is not explained by ordinary carrying or by the
+    // course/yaw timing mismatch a turn produces -- a second of course lag at
+    // even a brisk 60 deg/s accounts for about 60 degrees.
     static constexpr double kDiscreditingDisagreementRad = 1.57; // 90 degrees
+    // ...but one on its own is still ordinary: GPS course is noisy, and the
+    // measured 90th-percentile residual across four logged walks is 55-97
+    // degrees. A *cluster* is what cannot happen by chance, and is the
+    // signature of the carry angle having changed under the offset.
+    //
+    // Counted over a short window rather than strictly consecutively, because
+    // the disagreements a re-grip produces are not unbroken: on the walk where
+    // the reported position reversed, residuals of 161, 178, 77, 173 and 169
+    // degrees arrived in that order, and a consecutive counter reset on the
+    // 77 and never fired at all.
+    //
+    // Counted across mid-turn observations too, since those are exactly when
+    // a walker is likely to shift their grip. Four in five was chosen by
+    // sweeping both against the four logged walks: it fires on every genuine
+    // re-grip and never on the session with no carry change, where three in
+    // five and two in three both raised false alarms and cost more heading
+    // accuracy than the detection bought back.
+    static constexpr int kDisagreementWindow = 5;
+    static constexpr int kDisagreementsToDiscredit = 4;
 
 private:
     double offsetRad_ = 0.0;
@@ -122,6 +142,9 @@ private:
     int observations_ = 0;
     bool havePreviousCourse_ = false;
     double previousCourseRad_ = 0.0;
+    // One bit per recent observation, most recent in bit 0: whether it
+    // disagreed with the offset by more than kDiscreditingDisagreementRad.
+    unsigned recentDisagreements_ = 0;
 };
 
 } // namespace androidfilter
